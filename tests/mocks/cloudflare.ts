@@ -10,7 +10,7 @@
  * - createMockEnv: Creates mock Cloudflare environment
  */
 
-// Mock R2 object for get/put operations
+/** Mimics R2 object contents supplied as strings or byte streams. */
 export class MockR2Object {
   constructor(
     public key: string,
@@ -45,7 +45,7 @@ export class MockR2Object {
   }
 }
 
-// Mock R2 bucket with in-memory storage
+/** In-memory R2 bucket. */
 export class MockR2Bucket {
   private storage = new Map<string, MockR2Object>();
 
@@ -86,14 +86,11 @@ export class MockR2Bucket {
   }
 }
 
-// Mock Fetcher for static assets (prompts)
+/** Asset fetcher for test prompts. */
 export class MockFetcher {
-  private prompts = new Map<string, string>();
-
-  constructor() {
-    this.prompts.set(
-      "pace_foo_research",
-      `You are a feedback note generator for the Canadian Armed Forces.
+  private prompts = new Map(
+    Object.entries({
+      pace_foo_research: `You are a feedback note generator for the Canadian Armed Forces.
 
 Rank: {rank}
 
@@ -103,12 +100,8 @@ Rank: {rank}
 # Examples
 {examples}
 
-Generate a professional feedback note based on the context provided.`
-    );
-
-    this.prompts.set(
-      "prime_foo",
-      `You are CAF-GPT, an AI assistant for Canadian Armed Forces personnel.
+Generate a professional feedback note based on the context provided.`,
+      prime_foo: `You are CAF-GPT, an AI assistant for Canadian Armed Forces personnel.
 
 Respond to queries about policies, leave, and generate feedback notes.
 
@@ -116,12 +109,8 @@ Use XML format:
 - <reply>text</reply> for direct responses
 - <research><sub_agent name="agent_name"><query>text</query></sub_agent></research> for research
 - <feedback_note rank="cpl">context</feedback_note> for feedback notes
-- <no_response /> when no response is needed`
-    );
-
-    this.prompts.set(
-      "memory_foo",
-      `# Memory Update Agent
+- <no_response /> when no response is needed`,
+      memory_foo: `# Memory Update Agent
 
 You are a memory management agent for CAF-GPT.
 
@@ -137,27 +126,19 @@ If new information worth remembering:
 <memory>Updated memory content</memory>
 
 If nothing new:
-<unchanged>true</unchanged>`
-    );
-  }
+<unchanged>true</unchanged>`,
+    })
+  );
 
   async fetch(request: Request | string): Promise<Response> {
     const url = request instanceof Request ? request.url : request;
     const match = url.match(/\/prompts\/([^.]+)\.md$/);
 
-    if (match) {
-      const promptName = match[1];
-      const content = this.prompts.get(promptName);
+    const content = match && this.prompts.get(match[1]);
 
-      if (content) {
-        return new Response(content, {
-          status: 200,
-          headers: { "Content-Type": "text/markdown" },
-        });
-      }
-    }
-
-    return new Response("Not Found", { status: 404 });
+    return content
+      ? new Response(content, { status: 200, headers: { "Content-Type": "text/markdown" } })
+      : new Response("Not Found", { status: 404 });
   }
 
   // Helper to add custom prompts in tests
@@ -166,18 +147,13 @@ If nothing new:
   }
 }
 
-// Create a complete mock environment
+/** Builds the fake Worker bindings consumed by unit tests. */
 export function createMockEnv(overrides?: Partial<Env>): Env {
-  const mockR2 = new MockR2Bucket();
-  const mockAssets = new MockFetcher();
-
   const bindings = {
-    R2_BUCKET: mockR2,
-    ASSETS: mockAssets,
+    R2_BUCKET: new MockR2Bucket(),
+    ASSETS: new MockFetcher(),
     AI: {},
-    EMAIL: {
-      send: async () => ({ messageId: "mock-email" }),
-    },
+    EMAIL: { send: async () => ({ messageId: "mock-email" }) },
     ...overrides,
   };
 
