@@ -11,14 +11,14 @@
  * - AgentCoordinator: Coordinates prime_foo processing with built-in AI SDK tools and a circuit breaker (maxSteps: 3)
  */
 
-import { APICallError, generateText, type StepResult, stepCountIs, tool, type ToolSet } from "ai";
+import { APICallError, generateText, stepCountIs, tool } from "ai";
 import { z } from "zod";
 import type { AppConfig } from "../config";
 import { AgentAPIError, AgentValidationError, BaseAppError } from "../errors";
 import { getSafeErrorMetadata, Logger } from "../Logger";
 import type { AgentResponse } from "../types";
 import { DoadFooAgent, LeaveFooAgent, PaceFooAgent, QroFooAgent } from "./sub-agents";
-import { createModel, createProviderOptions } from "./utils/BaseAgent";
+import { createModel, createProviderOptions, stopOnToolError } from "./utils/BaseAgent";
 import { PromptManager } from "./utils/PromptManager";
 
 interface PrimeFooStepFinishEvent {
@@ -54,48 +54,32 @@ export function toPrimeFooToolError<ErrorValue>(error: ErrorValue): Error {
   return new AgentValidationError("Prime_foo tool execution failed");
 }
 
-/**
- * Stops the Prime Foo loop once the latest step has a failed tool call, so a failure is not
- * re-run by the model (each batch_research retry redid every sub-agent call) and reaches the
- * error-reply boundary after one step.
- */
-export function stopOnToolError<Tools extends ToolSet>({
-  steps,
-}: {
-  steps: Array<StepResult<Tools>>;
-}): boolean {
-  return steps.at(-1)?.content.some((part) => part.type === "tool-error") ?? false;
-}
+export { stopOnToolError } from "./utils/BaseAgent";
 
+/** Coordinates Prime Foo tools and its bounded generation loop. */
 export class AgentCoordinator {
-  private logger: Logger;
-  private promptManager: PromptManager;
+  private logger = Logger.getInstance();
 
   private constructor(
     private env: Env,
     private config: AppConfig,
-    promptManager: PromptManager,
+    private promptManager: PromptManager,
     private leaveFooAgent: LeaveFooAgent,
     private doadFooAgent: DoadFooAgent,
     private qroFooAgent: QroFooAgent,
     private paceFooAgent: PaceFooAgent,
     private dependencies: AgentCoordinatorDependencies
-  ) {
-    this.logger = Logger.getInstance();
-    this.promptManager = promptManager;
-  }
+  ) {}
 
   static async create(
     env: Env,
     config: AppConfig,
     dependencies: Partial<AgentCoordinatorDependencies> = {}
   ): Promise<AgentCoordinator> {
-    const promptManager = new PromptManager(env.ASSETS);
-
     return new AgentCoordinator(
       env,
       config,
-      promptManager,
+      new PromptManager(env.ASSETS),
       new LeaveFooAgent(env, config),
       new DoadFooAgent(env, config),
       new QroFooAgent(env, config),
@@ -118,9 +102,7 @@ export class AgentCoordinator {
 
       let systemPrompt = await this.promptManager.getPrompt("prime_foo");
 
-      if (memory && memory.trim().length > 0) {
-        systemPrompt = `${systemPrompt}\n\n<memory>\n${memory}\n</memory>`;
-      }
+      if (memory && memory.trim().length > 0) systemPrompt += `\n\n<memory>\n${memory}\n</memory>`;
 
       const modelConfig = this.config.llm.models.primeFoo;
       const model = this.dependencies.createModel(this.env, modelConfig.model);
@@ -136,15 +118,12 @@ export class AgentCoordinator {
         // Fail loudly: a tool error ends generation; never let the model re-call the tool.
         stopWhen: [stepCountIs(maxSteps), stopOnToolError],
         onStepFinish: ({ stepNumber, toolCalls }: PrimeFooStepFinishEvent) => {
-          if (toolCalls.length > 0) {
-            this.logger.info("Tool call tracked", { stepNumber: stepNumber + 1, maxSteps });
+          if (toolCalls.length === 0) return;
+          const counts = { stepNumber: stepNumber + 1, maxSteps };
+          this.logger.info("Tool call tracked", counts);
 
-            if (stepNumber + 1 >= maxSteps) {
-              this.logger.warn("Circuit breaker: tool call limit reached", {
-                stepNumber: stepNumber + 1,
-                maxSteps,
-              });
-            }
+          if (counts.stepNumber >= maxSteps) {
+            this.logger.warn("Circuit breaker: tool call limit reached", counts);
           }
         },
         tools: {
@@ -184,31 +163,26 @@ export class AgentCoordinator {
                 },
               ] as const;
 
-              const domainAnswers = await Promise.all(
-                domains.map(({ queries, research }) =>
-                  queries && queries.length > 0
-                    ? Promise.all(
-                        queries.map(async (query, index) => {
-                          const answer = await research(query);
+              const results = await Promise.all(
+                domains.map(async ({ queries, heading, research }) => {
+                  if (!queries || queries.length === 0) return null;
 
-                          return `Query ${index + 1}: "${query}"\nAnswer: ${answer}\n`;
-                        })
-                      )
-                    : Promise.resolve(null)
-                )
+                  const answers = await Promise.all(
+                    queries.map(async (query, index) => {
+                      const answer = await research(query);
+
+                      return `Query ${index + 1}: "${query}"\nAnswer: ${answer}\n`;
+                    })
+                  );
+
+                  return `${heading}\n${answers.join("\n")}`;
+                })
               );
 
-              const results: string[] = [];
-
-              for (let i = 0; i < domains.length; i++) {
-                const answers = domainAnswers[i];
-
-                if (!answers) continue;
-                results.push(domains[i].heading);
-                results.push(answers.join("\n"));
-              }
-
-              return results.length > 0 ? results.join("\n") : "No research queries provided.";
+              return (
+                results.filter((section) => section !== null).join("\n") ||
+                "No research queries provided."
+              );
             },
           }),
           generate_feedback_note: tool({
@@ -221,11 +195,8 @@ export class AgentCoordinator {
             execute: async ({ rank, context }) => this.paceFooAgent.generateNote(rank, context),
           }),
         },
+        ...(providerOptions && { providerOptions }),
       };
-
-      if (providerOptions) {
-        Object.assign(generationOptions, { providerOptions });
-      }
 
       const result = await this.dependencies.generateText(generationOptions);
 
@@ -254,14 +225,10 @@ How to use CAF-GPT:<br>
 <pre><code>https://caf-gpt.com</code></pre>
 </div>`;
 
-      const finalContent = result.text + signature;
-
+      const content = result.text + signature;
       this.logger.performance("prime_foo processing", startTime);
 
-      return {
-        content: finalContent,
-        shouldRespond: true,
-      };
+      return { content, shouldRespond: true };
     } catch (error) {
       const errorMetadata = {
         processingTime: Date.now() - startTime,

@@ -9,6 +9,7 @@
  * - parseManifestIndex: Extracts ordered rows and counts malformed or unsafe table rows
  * - parseManifestRows: Extracts ordered Id/Title/File rows from a markdown table
  * - parseManifestTable: Extracts an Id-to-File map from a markdown table
+ * - isHeaderRow: Recognizes the table header
  * - isSafeId: Validates a relative file identifier without traversal or absolute paths
  * - isSafeFilePath: Validates a relative file identifier that ends with .md
  */
@@ -62,10 +63,7 @@ export interface ManifestIndex {
 /** Header cells of the shared policy index table, compared case-insensitively. */
 const HEADER_CELLS = ["id", "title", "file"] as const;
 
-/**
- * Whether a table row is the `| Id | Title | File |` header.
- * @param cells - Trimmed cells of one table row
- */
+/** Recognizes the `| Id | Title | File |` header in trimmed cells. */
 function isHeaderRow(cells: string[]): boolean {
   return (
     cells.length === HEADER_CELLS.length &&
@@ -73,12 +71,7 @@ function isHeaderRow(cells: string[]): boolean {
   );
 }
 
-/**
- * Parse a `| Id | Title | File |` markdown table into ordered rows and count the table rows that
- * were dropped (wrong column count, unsafe Id, or a File that is not a safe relative .md path), so
- * callers can log the count and fail loudly when nothing usable remains.
- * @param markdown - Index markdown that may include prose around the table
- */
+/** Extract ordered, safe index rows from markdown and count malformed or unsafe rows. */
 export function parseManifestIndex(markdown: string): ManifestIndex {
   const rows: ManifestRow[] = [];
   let skippedRows = 0;
@@ -106,22 +99,12 @@ export function parseManifestIndex(markdown: string): ManifestIndex {
   return { rows, skippedRows };
 }
 
-/**
- * Parse a `| Id | Title | File |` markdown table into ordered rows.
- * Invalid rows are dropped; use parseManifestIndex when the dropped-row count matters.
- * @param markdown - Index markdown that may include prose around the table
- */
+/** Extract ordered valid rows; use parseManifestIndex when skipped-row counts matter. */
 export function parseManifestRows(markdown: string): ManifestRow[] {
   return parseManifestIndex(markdown).rows;
 }
 
 /** Parse a `| Id | Title | File |` markdown table into an Id-to-File map. Invalid rows are skipped silently. */
 export function parseManifestTable(markdown: string): Map<string, string> {
-  const manifest = new Map<string, string>();
-
-  for (const row of parseManifestRows(markdown)) {
-    manifest.set(row.id, row.file);
-  }
-
-  return manifest;
+  return new Map(parseManifestRows(markdown).map(({ id, file }) => [id, file]));
 }

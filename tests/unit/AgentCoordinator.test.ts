@@ -16,7 +16,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockEnv } from "../mocks";
 
 import { AgentCoordinator, toPrimeFooToolError } from "../../src/agents/AgentCoordinator";
-import { DoadFooAgent } from "../../src/agents/sub-agents/DoadFooAgent";
+import {
+  DoadFooAgent,
+  LeaveFooAgent,
+  PaceFooAgent,
+  QroFooAgent,
+} from "../../src/agents/sub-agents";
 import { createConfig } from "../../src/config";
 import {
   AgentAPIError,
@@ -29,6 +34,19 @@ import { Logger } from "../../src/Logger";
 const mockGenerateText = vi.fn();
 const testModel = createOpenAI({ apiKey: "unused" }).responses("test");
 const createTestModel = vi.fn(() => testModel);
+
+/** Create Prime Foo with either a scripted SDK result or a real SDK mock model. */
+function makeCoordinator(model?: MockLanguageModelV3) {
+  const env = createMockEnv();
+
+  return AgentCoordinator.create(
+    env,
+    createConfig(env),
+    model
+      ? { createModel: () => model, generateText }
+      : { createModel: createTestModel, generateText: mockGenerateText }
+  );
+}
 
 describe("AgentCoordinator failure logging", () => {
   beforeEach(() => {
@@ -81,12 +99,7 @@ describe("AgentCoordinator failure logging", () => {
 
     mockGenerateText.mockRejectedValueOnce(apiError);
     const loggerError = vi.spyOn(Logger.getInstance(), "error");
-    const testEnv = createMockEnv();
-
-    const coordinator = await AgentCoordinator.create(testEnv, createConfig(testEnv), {
-      createModel: createTestModel,
-      generateText: mockGenerateText,
-    });
+    const coordinator = await makeCoordinator();
 
     await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toBe(apiError);
 
@@ -113,12 +126,7 @@ describe("AgentCoordinator failure logging", () => {
 
     mockGenerateText.mockRejectedValueOnce(ordinaryError);
     const loggerError = vi.spyOn(Logger.getInstance(), "error");
-    const testEnv = createMockEnv();
-
-    const coordinator = await AgentCoordinator.create(testEnv, createConfig(testEnv), {
-      createModel: createTestModel,
-      generateText: mockGenerateText,
-    });
+    const coordinator = await makeCoordinator();
 
     await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toBe(ordinaryError);
 
@@ -171,14 +179,53 @@ describe("Prime Foo tool error mapping", () => {
       text: "",
       steps: [{ content: [{ type: "tool-error", toolName: "batch_research", error: storage }] }],
     });
-    const testEnv = createMockEnv();
-
-    const coordinator = await AgentCoordinator.create(testEnv, createConfig(testEnv), {
-      createModel: createTestModel,
-      generateText: mockGenerateText,
-    });
+    const coordinator = await makeCoordinator();
 
     await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toBe(storage);
+  });
+});
+
+describe("Prime Foo configuration", () => {
+  it("does not call the SDK on whitespace-only context", async () => {
+    const coordinator = await makeCoordinator();
+
+    await expect(coordinator.processWithPrimeFoo(" ")).resolves.toEqual({
+      content: "",
+      shouldRespond: false,
+    });
+    expect(mockGenerateText).not.toHaveBeenCalled();
+  });
+
+  it("preserves ordered research sections, feedback delegation, and memory context", async () => {
+    vi.spyOn(LeaveFooAgent.prototype, "research").mockResolvedValue("Leave answer");
+    vi.spyOn(DoadFooAgent.prototype, "research").mockResolvedValue("DOAD answer");
+    vi.spyOn(QroFooAgent.prototype, "research").mockResolvedValue("QR&O answer");
+    const feedback = vi.spyOn(PaceFooAgent.prototype, "generateNote").mockResolvedValue("Feedback");
+
+    mockGenerateText.mockImplementationOnce(async ({ system, tools }) => {
+      expect(system).toContain("<memory>\nPrivate fixture memory\n</memory>");
+
+      const batch = await tools.batch_research.execute({
+        leave_queries: ["Leave?"],
+        doad_queries: ["DOAD?"],
+        qro_queries: ["QR&O?"],
+      });
+
+      expect(batch).toBe(
+        '=== Leave Policy Research ===\n\nQuery 1: "Leave?"\nAnswer: Leave answer\n\n=== DOAD Policy Research ===\n\nQuery 1: "DOAD?"\nAnswer: DOAD answer\n\n=== QR&O Policy Research ===\n\nQuery 1: "QR&O?"\nAnswer: QR&O answer\n'
+      );
+      expect(await tools.generate_feedback_note.execute({ rank: "wo", context: "Example" })).toBe(
+        "Feedback"
+      );
+
+      return { text: "Answer", steps: [] };
+    });
+
+    const coordinator = await makeCoordinator();
+    await expect(
+      coordinator.processWithPrimeFoo("Safe context", "Private fixture memory")
+    ).resolves.toMatchObject({ shouldRespond: true });
+    expect(feedback).toHaveBeenCalledWith("wo", "Example");
   });
 });
 
@@ -216,17 +263,30 @@ describe("Prime Foo fail-loudly on tool errors", () => {
     const failure = new AgentValidationError("DOAD policy read_file correction budget exhausted");
 
     const research = vi.spyOn(DoadFooAgent.prototype, "research").mockRejectedValue(failure);
-    const testEnv = createMockEnv();
-
-    const coordinator = await AgentCoordinator.create(testEnv, createConfig(testEnv), {
-      createModel: () => model,
-      generateText,
-    });
+    const coordinator = await makeCoordinator(model);
 
     await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toBe(failure);
     expect(model.doGenerateCalls).toHaveLength(1);
     expect(research).toHaveBeenCalledTimes(1);
     research.mockRestore();
+  });
+
+  it("stops at three successful tool calls if the model keeps requesting research", async () => {
+    const model = alwaysResearchModel();
+    const research = vi.spyOn(DoadFooAgent.prototype, "research").mockResolvedValue("DOAD answer");
+    const warn = vi.spyOn(Logger.getInstance(), "warn");
+    const coordinator = await makeCoordinator(model);
+
+    await expect(coordinator.processWithPrimeFoo("safe context")).resolves.toEqual({
+      content: "",
+      shouldRespond: false,
+    });
+    expect(model.doGenerateCalls).toHaveLength(3);
+    expect(research).toHaveBeenCalledTimes(3);
+    expect(warn).toHaveBeenCalledWith("Circuit breaker: tool call limit reached", {
+      stepNumber: 3,
+      maxSteps: 3,
+    });
   });
 
   it("still continues to the answer step after a successful tool call", async () => {
@@ -248,12 +308,7 @@ describe("Prime Foo fail-loudly on tool errors", () => {
     });
 
     const research = vi.spyOn(DoadFooAgent.prototype, "research").mockResolvedValue("DOAD answer");
-    const testEnv = createMockEnv();
-
-    const coordinator = await AgentCoordinator.create(testEnv, createConfig(testEnv), {
-      createModel: () => model,
-      generateText,
-    });
+    const coordinator = await makeCoordinator(model);
 
     const response = await coordinator.processWithPrimeFoo("safe context");
     expect(response.shouldRespond).toBe(true);

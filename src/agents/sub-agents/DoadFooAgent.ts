@@ -8,8 +8,13 @@
  */
 
 import type { AppConfig } from "../../config";
-import { ToolReadingAgent, type ToolReadingAgentDependencies } from "../utils/ToolReadingAgent";
+import {
+  POLICY_READ_LIMITS,
+  ToolReadingAgent,
+  type ToolReadingAgentDependencies,
+} from "../utils/ToolReadingAgent";
 
+/** Configures bounded reads over the DOAD index. */
 export class DoadFooAgent extends ToolReadingAgent {
   constructor(env: Env, config: AppConfig, dependencies: ToolReadingAgentDependencies = {}) {
     super(
@@ -21,11 +26,7 @@ export class DoadFooAgent extends ToolReadingAgent {
         modelKey: "doadFoo",
         promptName: "doad_foo_tool_reader",
         indexVariableName: "doad_table",
-        readLimits: {
-          totalCalls: 5,
-          successfulReads: 3,
-          badCalls: 2,
-        },
+        readLimits: { ...POLICY_READ_LIMITS },
         formatDocumentTag: (id, content) => `<DOAD_${id}>\n${content}\n</DOAD_${id}>`,
       },
       dependencies

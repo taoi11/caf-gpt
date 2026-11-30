@@ -16,13 +16,12 @@ interface RenderedPrompt {
   user: string;
 }
 
+/** Loads, caches and renders prompts from the bound Worker assets. */
 export class PromptManager {
-  private logger: Logger;
+  private logger = Logger.getInstance();
   private promptCache = new Map<string, string>();
 
-  constructor(private assets: Fetcher) {
-    this.logger = Logger.getInstance();
-  }
+  constructor(private assets: Fetcher) {}
 
   async getPrompt(promptName: string): Promise<string> {
     const cached = this.promptCache.get(promptName);
@@ -61,19 +60,12 @@ export class PromptManager {
     variables: Record<string, string | undefined>
   ): Promise<RenderedPrompt> {
     const rawPrompt = await this.getPrompt(promptName);
-    const userInput = variables.user_input ?? "";
+    const user = variables.user_input ?? "";
 
-    const system = rawPrompt.replaceAll(/\{([a-zA-Z0-9_]+)\}/g, (_match, key: string) => {
-      if (key === "user_input") {
-        return "";
-      }
+    const system = rawPrompt.replaceAll(/\{([a-zA-Z0-9_]+)\}/g, (match, key: string) =>
+      key === "user_input" ? "" : (variables[key] ?? match)
+    );
 
-      return variables[key] ?? `{${key}}`;
-    });
-
-    return {
-      system,
-      user: userInput,
-    };
+    return { system, user };
   }
 }

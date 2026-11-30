@@ -1,13 +1,10 @@
 /**
  * src/Logger.ts
  *
- * Singleton logger using native console for Cloudflare Workers
- * Cloudflare Workers automatically captures console logs with timestamps
- * Logs are emitted as plain objects so Workers Logs can index each field
+ * Structured console logger; Cloudflare Workers adds timestamps and indexes object fields.
  *
  * Top-level declarations:
  * - Logger: Singleton logger using native console - Workers handles timestamps and structured logging
- * - getInstance: Returns the singleton Logger instance
  * - getSafeErrorMetadata: Extracts only content-free error classification
  */
 
@@ -25,41 +22,30 @@ export interface SafeErrorMetadata {
   recoverable?: boolean;
 }
 
-// Simple logger using native console - Workers handles timestamps and structured logging
-// Pass a plain object. Workers indexes its fields; a JSON string is one opaque message.
+/** Pass plain objects: Workers indexes their fields, unlike opaque JSON strings. */
 export class Logger {
   private static instance: Logger;
 
-  private constructor() {
-    // Private constructor to enforce singleton pattern
-  }
+  private constructor() {}
 
   static getInstance(): Logger {
-    if (!Logger.instance) {
-      Logger.instance = new Logger();
-    }
-
-    return Logger.instance;
-  }
-
-  private emit<Data extends object>(method: "log" | "warn" | "error" | "debug", data: Data): void {
-    console[method](data);
+    return (Logger.instance ??= new Logger());
   }
 
   info<Context extends object>(message: string, context?: Context): void {
-    this.emit("log", { message, level: "info", ...context });
+    console.log({ message, level: "info", ...context });
   }
 
   warn<Context extends object>(message: string, context?: Context): void {
-    this.emit("warn", { message, level: "warn", ...context });
+    console.warn({ message, level: "warn", ...context });
   }
 
   error<Context extends object>(message: string, context?: Context): void {
-    this.emit("error", { message, level: "error", ...context });
+    console.error({ message, level: "error", ...context });
   }
 
   debug<Context extends object>(message: string, context?: Context): void {
-    this.emit("debug", { message, level: "debug", ...context });
+    console.debug({ message, level: "debug", ...context });
   }
 
   performance<Context extends object>(
@@ -68,7 +54,7 @@ export class Logger {
     context?: Context
   ): void {
     const processingTime = Date.now() - startTime;
-    this.emit("log", {
+    console.log({
       message: `Performance: ${operation} completed in ${processingTime}ms`,
       level: "info",
       ...context,
@@ -78,26 +64,14 @@ export class Logger {
   }
 }
 
-/**
- * Extracts safe error class/code metadata without exception text or stack content.
- * Name and code are logged only when allowlisted; anything else becomes a fixed classification
- * because third-party errors may place addresses or message content in either field.
- */
+/** Classifies errors by allowlisted names and codes; third parties may put private content there. */
 export function getSafeErrorMetadata<ErrorValue>(error: ErrorValue): SafeErrorMetadata {
-  if (!(error instanceof Error)) {
-    return { errorName: "UnknownError" };
-  }
+  if (!(error instanceof Error)) return { errorName: "UnknownError" };
+  const { code, recoverable } = ErrorMetadataDetailsSchema.parse(error);
 
-  const details = ErrorMetadataDetailsSchema.parse(error);
-  const metadata: SafeErrorMetadata = { errorName: toLoggableErrorName(error.name) };
-
-  if (details.code !== undefined) {
-    metadata.errorCode = toLoggableErrorCode(details.code);
-  }
-
-  if (details.recoverable !== undefined) {
-    metadata.recoverable = details.recoverable;
-  }
-
-  return metadata;
+  return {
+    errorName: toLoggableErrorName(error.name),
+    ...(code !== undefined && { errorCode: toLoggableErrorCode(code) }),
+    ...(recoverable !== undefined && { recoverable }),
+  };
 }
