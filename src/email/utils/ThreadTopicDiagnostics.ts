@@ -14,7 +14,6 @@
  * Top-level declarations:
  * - ThreadTopicDiagnostics: Boolean-only topic diagnostics
  * - hasSubjectTag: Whether a subject carries a gateway-style tag in its leading prefixes
- * - normalizeExchangeSubject: Exchange's one-prefix subject normalization, or undefined
  * - decodeTopicHeader: Decodes RFC 2047 encoded words in a raw Thread-Topic header value
  * - normalizeTopic: Comparison form of a topic (whitespace collapsed, uppercased)
  * - keepsThreadTopic: Whether Exchange keeps the Thread-Topic for a subject in every header order
@@ -51,31 +50,18 @@ const WARNING_PREFIX =
 /** Bounds the prefix scan; real subjects carry only a few stacked prefixes. */
 const MAX_PREFIX_TOKENS = 10;
 
-/**
- * Whether the subject's leading prefix chain (reply, forward and tag tokens in any order)
- * contains a gateway-style tag.
- * @param subject - Inbound subject as parsed
- */
+/** Detects gateway tags in the bounded leading prefix chain, before or after Re:/FW:. */
 export function hasSubjectTag(subject: string): boolean {
   let rest = subject;
 
   for (let step = 0; step < MAX_PREFIX_TOKENS; step++) {
     const bracketed = BRACKETED_TOKEN.exec(rest);
 
-    if (bracketed && LETTER.test(bracketed[1])) {
-      return true;
-    }
-
-    if (WARNING_PREFIX.test(rest)) {
-      return true;
-    }
+    if ((bracketed && LETTER.test(bracketed[1])) || WARNING_PREFIX.test(rest)) return true;
 
     const prefix = REPLY_OR_FORWARD_PREFIX.exec(rest);
 
-    if (!prefix) {
-      return false;
-    }
-
+    if (!prefix) return false;
     rest = rest.slice(prefix[0].length);
   }
 
@@ -85,22 +71,7 @@ export function hasSubjectTag(subject: string): boolean {
 /** Exchange subject prefix: 1-3 characters other than colon, blank or digit, a colon, blanks. */
 const EXCHANGE_SUBJECT_PREFIX = /^[^:\s0-9]{1,3}: */;
 
-/**
- * Exchange's subject normalization (MS-OXCMAIL 2.2.3.2.6.1): strips exactly one short prefix
- * such as "RE: " or "FW: ". Returns undefined when the subject has no such prefix.
- * @param subject - Inbound subject as parsed
- */
-function normalizeExchangeSubject(subject: string): string | undefined {
-  const prefix = EXCHANGE_SUBJECT_PREFIX.exec(subject);
-
-  return prefix ? subject.slice(prefix[0].length) : undefined;
-}
-
-/**
- * Decodes RFC 2047 encoded words so a raw Thread-Topic compares with the parser-decoded subject.
- * A malformed encoded word leaves the raw value, which then simply fails to match.
- * @param value - Raw Thread-Topic header value
- */
+/** Decodes RFC 2047 words; leaves malformed values raw. */
 function decodeTopicHeader(value: string): string {
   try {
     return decodeWords(value);
@@ -109,35 +80,21 @@ function decodeTopicHeader(value: string): string {
   }
 }
 
-/**
- * Topic comparison form: trimmed, whitespace collapsed, uppercased as Exchange hashes topics.
- * @param topic - Decoded topic or subject
- */
+/** Trims, collapses whitespace, and uppercases for Exchange topic comparison. */
 function normalizeTopic(topic: string): string {
   return topic.replace(/\s+/g, " ").trim().toUpperCase();
 }
 
-/**
- * Whether Exchange keeps the topic for this subject in every MIME header order.
- * @param subject - Inbound subject as parsed
- * @param normalizedTopic - Decoded inbound Thread-Topic in comparison form
- */
+/** Checks every header order per MS-OXCMAIL: strip one prefix and compare, else test suffix. */
 function keepsThreadTopic(subject: string, normalizedTopic: string): boolean {
-  const normalizedSubject = normalizeExchangeSubject(subject);
+  const prefix = EXCHANGE_SUBJECT_PREFIX.exec(subject);
 
-  return normalizedSubject === undefined
-    ? normalizeTopic(subject).endsWith(normalizedTopic)
-    : normalizeTopic(normalizedSubject) === normalizedTopic;
+  return prefix
+    ? normalizeTopic(subject.slice(prefix[0].length)) === normalizedTopic
+    : normalizeTopic(subject).endsWith(normalizedTopic);
 }
 
-/**
- * Builds boolean-only topic diagnostics. The header map does not keep MIME header order, so the
- * match follows MS-OXCMAIL 2.2.3.2.6.3 conservatively. A normalizable subject matches only when its
- * normalized remainder equals the topic, the outcome Exchange reaches in both orders. A subject
- * Exchange cannot normalize matches when it ends with the topic.
- * @param headers - Inbound header map with lowercase names
- * @param subject - Inbound subject as parsed
- */
+/** Reports three topic booleans without logging any headers or subject text. */
 export function describeThreadTopic(
   headers: Record<string, string> | undefined,
   subject: string

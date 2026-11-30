@@ -10,6 +10,9 @@
  *
  * Top-level declarations:
  * - OutlookThreadHeaders: Thread-Index/Thread-Topic headers for an outbound reply
+ * - decodeThreadIndex: Validates base64 and index structure
+ * - decodeHeaderFiletime: Restores a current or legacy FILETIME
+ * - resolveThreadTopic: Selects a safe inbound topic or stripped subject
  * - buildChildThreadIndex: Appends one MS-OXOMSG response level to a base64 parent Thread-Index
  * - buildOutlookThreadHeaders: Thread-Index/Thread-Topic for a reply, or none when the parent has no valid index
  */
@@ -40,10 +43,7 @@ export interface OutlookThreadHeaders {
   "Thread-Topic"?: string;
 }
 
-/**
- * Decodes a strict base64 Thread-Index that has a valid header and whole response levels.
- * Whitespace left by header folding is ignored, as RFC 2045 base64 decoders must.
- */
+/** Decodes a strict base64 Thread-Index with folded whitespace and only whole response levels. */
 function decodeThreadIndex(value: string | undefined): Uint8Array | undefined {
   const trimmed = value?.replace(/[ \t\r\n]+/g, "") ?? "";
 
@@ -94,14 +94,7 @@ function decodeHeaderFiletime(parent: Uint8Array, now: bigint): bigint {
   return legacy > now + CLOCK_SKEW_TOLERANCE ? legacy - (1n << LEGACY_HIGH_BYTE_SHIFT) : legacy;
 }
 
-/**
- * Appends one MS-OXOMSG response level to a base64 parent Thread-Index: the time since the
- * header's FILETIME (DC bit + 31-bit delta) plus one random byte. Returns undefined when the
- * parent is not a valid conversation index or the child would exceed the length cap.
- * @param parentThreadIndex - Inbound Thread-Index header value
- * @param nowMs - Current time in Unix milliseconds
- * @param randomByte - Random byte for the response level
- */
+/** Adds one response level (time delta and random byte), or rejects an invalid/oversized index. */
 export function buildChildThreadIndex(
   parentThreadIndex: string | undefined,
   nowMs: number,
@@ -109,9 +102,7 @@ export function buildChildThreadIndex(
 ): string | undefined {
   const parent = decodeThreadIndex(parentThreadIndex);
 
-  if (!parent || parent.length + RESPONSE_LEVEL_BYTES > MAX_THREAD_INDEX_BYTES) {
-    return undefined;
-  }
+  if (!parent || parent.length + RESPONSE_LEVEL_BYTES > MAX_THREAD_INDEX_BYTES) return undefined;
 
   const now = BigInt(Math.trunc(nowMs)) * 10000n + FILETIME_UNIX_EPOCH_OFFSET;
   const headerTime = decodeHeaderFiletime(parent, now);
@@ -122,39 +113,23 @@ export function buildChildThreadIndex(
 
   const child = new Uint8Array(parent.length + RESPONSE_LEVEL_BYTES);
   child.set(parent);
-  const offset = parent.length;
-  child[offset] = (level >>> 24) & 0xff;
-  child[offset + 1] = (level >>> 16) & 0xff;
-  child[offset + 2] = (level >>> 8) & 0xff;
-  child[offset + 3] = level & 0xff;
-  child[offset + 4] = randomByte & 0xff;
+  new DataView(child.buffer).setUint32(parent.length, level, false);
+  child[parent.length + 4] = randomByte & 0xff;
 
   return btoa(String.fromCharCode(...child));
 }
 
 /** Conversation topic: the inbound Thread-Topic, else the subject without reply prefixes. */
 function resolveThreadTopic(inboundTopic: string | undefined, subject: string): string | undefined {
-  for (const candidate of [inboundTopic?.trim(), stripReplyPrefixes(subject)]) {
-    if (
+  return [inboundTopic?.trim(), stripReplyPrefixes(subject)].find(
+    (candidate) =>
       candidate &&
       candidate.length <= MAX_THREAD_TOPIC_LENGTH &&
       PRINTABLE_ASCII_PATTERN.test(candidate)
-    ) {
-      return candidate;
-    }
-  }
-
-  return undefined;
+  );
 }
 
-/**
- * Builds Thread-Index (child of the inbound index) and Thread-Topic for a reply. Returns no
- * headers when the inbound email has no valid Thread-Index: a fresh index would start a new
- * Exchange conversation anyway. Thread-Topic is omitted when the topic is not printable ASCII.
- * @param headers - Inbound header map with lowercase names
- * @param subject - Inbound subject as parsed
- * @param nowMs - Current time in Unix milliseconds
- */
+/** Builds reply headers from a valid parent, omitting absent/unsafe index or topic values. */
 export function buildOutlookThreadHeaders(
   headers: Record<string, string> | undefined,
   subject: string,
@@ -163,16 +138,11 @@ export function buildOutlookThreadHeaders(
   const randomByte = crypto.getRandomValues(new Uint8Array(1))[0];
   const threadIndex = buildChildThreadIndex(headers?.["thread-index"], nowMs, randomByte);
 
-  if (!threadIndex) {
-    return {};
-  }
-
-  const outlookHeaders: OutlookThreadHeaders = { "Thread-Index": threadIndex };
+  if (!threadIndex) return {};
   const threadTopic = resolveThreadTopic(headers?.["thread-topic"], subject);
+  const reply: OutlookThreadHeaders = { "Thread-Index": threadIndex };
 
-  if (threadTopic) {
-    outlookHeaders["Thread-Topic"] = threadTopic;
-  }
+  if (threadTopic) reply["Thread-Topic"] = threadTopic;
 
-  return outlookHeaders;
+  return reply;
 }

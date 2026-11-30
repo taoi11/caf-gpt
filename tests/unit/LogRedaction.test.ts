@@ -3,7 +3,8 @@
  *
  * Unit tests for privacy-preserving email-path log helpers and safe error metadata
  *
- * Tests:
+ * Top-level declarations and tests:
+ * - namedError: Creates a custom provider-style error.
  * - toLoggableErrorName/toLoggableErrorCode pass allowlisted values and classify everything else
  * - every AI_* error name in the installed AI SDK builds is allowlisted (drift guard)
  * - getLogSafeDomain returns only the domain portion of an address
@@ -38,49 +39,43 @@ import { getSafeErrorMetadata } from "../../src/Logger";
 
 const EMAIL_REF_PATTERN = /^[0-9a-f]{16}$/;
 
+/** Gives an error a custom name, as errors thrown by providers do. */
+function namedError(name: string, message: string): Error {
+  return Object.assign(new Error(message), { name });
+}
+
 describe("getAiUpstreamCode", () => {
-  /** Builds an error with the given name and message. */
-  function namedError(name: string, message: string): Error {
-    const error = new Error(message);
-    error.name = name;
-
-    return error;
-  }
-
-  it("returns only the leading numeric code of a Workers AI binding error", () => {
-    expect(getAiUpstreamCode(namedError("InferenceUpstreamError", "5006: bad input text"))).toBe(
-      5006
-    );
-    expect(getAiUpstreamCode(namedError("AiInternalError", "3040: capacity"))).toBe(3040);
+  it.each([
+    ["InferenceUpstreamError", "5006: bad input text", 5006],
+    ["AiInternalError", "3040: capacity", 3040],
+    ["Error", "5006: looks like a code", undefined],
+    ["InferenceUpstreamError", "raw body 5006:", undefined],
+    ["InferenceUpstreamError", "user@forces.gc.ca", undefined],
+  ])("extracts only a leading code from an allowlisted %s: %j", (name, message, expected) => {
+    expect(getAiUpstreamCode(namedError(name, message))).toBe(expected);
   });
 
-  it("returns undefined for other errors and for messages without a leading code", () => {
-    expect(getAiUpstreamCode(namedError("Error", "5006: looks like a code"))).toBeUndefined();
-    expect(
-      getAiUpstreamCode(namedError("InferenceUpstreamError", "raw body 5006:"))
-    ).toBeUndefined();
-    expect(
-      getAiUpstreamCode(namedError("InferenceUpstreamError", "user@forces.gc.ca"))
-    ).toBeUndefined();
+  it("rejects a string with a leading code", () => {
     expect(getAiUpstreamCode("5006: string")).toBeUndefined();
   });
 });
 
 describe("toLoggableErrorName", () => {
-  it("passes allowlisted built-in, app, and AI SDK error names", () => {
-    expect(toLoggableErrorName("TypeError")).toBe("TypeError");
-    expect(toLoggableErrorName("EmailParsingError")).toBe("EmailParsingError");
-    expect(toLoggableErrorName("AI_APICallError")).toBe("AI_APICallError");
-    expect(toLoggableErrorName("InferenceUpstreamError")).toBe("InferenceUpstreamError");
-    expect(toLoggableErrorName("AiInternalError")).toBe("AiInternalError");
-  });
+  it.each([
+    "TypeError",
+    "EmailParsingError",
+    "AI_APICallError",
+    "InferenceUpstreamError",
+    "AiInternalError",
+  ])("keeps the allowlisted name %s", (name) => expect(toLoggableErrorName(name)).toBe(name));
 
-  it("classifies identifier-shaped and free-text unknown names as OtherError", () => {
-    expect(toLoggableErrorName("ProjectFalcon")).toBe(OTHER_ERROR_NAME);
-    expect(toLoggableErrorName("Delivery to user@forces.gc.ca failed")).toBe(OTHER_ERROR_NAME);
-    expect(toLoggableErrorName("")).toBe(OTHER_ERROR_NAME);
-    expect(toLoggableErrorName(undefined)).toBe(OTHER_ERROR_NAME);
-  });
+  it.each([
+    "ProjectFalcon",
+    "Delivery to user@forces.gc.ca failed",
+    "",
+    undefined,
+  ])("classifies a non-allowlisted name %j as OtherError", (name) =>
+    expect(toLoggableErrorName(name)).toBe(OTHER_ERROR_NAME));
 });
 
 describe("AI SDK error name allowlist", () => {
@@ -104,24 +99,25 @@ describe("AI SDK error name allowlist", () => {
 });
 
 describe("toLoggableErrorCode", () => {
-  it("passes allowlisted app codes and classifies the rest as other", () => {
-    expect(toLoggableErrorCode("EMAIL_PARSING_ERROR")).toBe("EMAIL_PARSING_ERROR");
-    expect(toLoggableErrorCode("ProjectFalcon")).toBe(OTHER_ERROR_CODE);
-    expect(toLoggableErrorCode("rejected user@forces.gc.ca")).toBe(OTHER_ERROR_CODE);
+  it.each([
+    ["EMAIL_PARSING_ERROR", "EMAIL_PARSING_ERROR"],
+    ["ProjectFalcon", OTHER_ERROR_CODE],
+    ["rejected user@forces.gc.ca", OTHER_ERROR_CODE],
+  ])("maps code %j to %j", (code, expected) => {
+    expect(toLoggableErrorCode(code)).toBe(expected);
   });
 });
 
 describe("getLogSafeDomain", () => {
-  it("returns only the lowercase domain", () => {
-    expect(getLogSafeDomain("Luffy.Dhaliwal@Forces.GC.ca")).toBe("forces.gc.ca");
-    expect(getLogSafeDomain("Name <Someone@Example.com>")).toBe("example.com");
-  });
-
-  it("returns empty or invalid markers instead of raw input", () => {
-    expect(getLogSafeDomain("")).toBe("");
-    expect(getLogSafeDomain(undefined)).toBe("");
-    expect(getLogSafeDomain("no-at-sign")).toBe("");
-    expect(getLogSafeDomain("a@bad domain with spaces")).toBe("invalid");
+  it.each([
+    ["Luffy.Dhaliwal@Forces.GC.ca", "forces.gc.ca"],
+    ["Name <Someone@Example.com>", "example.com"],
+    ["", ""],
+    [undefined, ""],
+    ["no-at-sign", ""],
+    ["a@bad domain with spaces", "invalid"],
+  ])("returns only a lowercase domain or safe marker for %j", (email, expected) => {
+    expect(getLogSafeDomain(email)).toBe(expected);
   });
 });
 
@@ -166,19 +162,14 @@ describe("getSafeErrorMetadata", () => {
     });
   });
 
-  it("classifies unknown identifier-shaped and free-text names and codes", () => {
-    const tokenError = new Error("message text");
-    tokenError.name = "ProjectFalcon";
-    Object.assign(tokenError, { code: "ProjectFalcon" });
-    expect(getSafeErrorMetadata(tokenError)).toEqual({
-      errorName: OTHER_ERROR_NAME,
-      errorCode: OTHER_ERROR_CODE,
-    });
+  it.each([
+    ["ProjectFalcon", "ProjectFalcon"],
+    ["Delivery to user@forces.gc.ca failed", "rejected recipient user@forces.gc.ca"],
+  ])("does not echo unknown names or codes: %j", (name, code) => {
+    const metadata = getSafeErrorMetadata(
+      Object.assign(namedError(name, "message text"), { code })
+    );
 
-    const textError = new Error("message text");
-    textError.name = "Delivery to user@forces.gc.ca failed";
-    Object.assign(textError, { code: "rejected recipient user@forces.gc.ca" });
-    const metadata = getSafeErrorMetadata(textError);
     expect(metadata).toEqual({ errorName: OTHER_ERROR_NAME, errorCode: OTHER_ERROR_CODE });
     expect(JSON.stringify(metadata)).not.toContain("@");
   });
@@ -220,7 +211,7 @@ describe("toLoggableToolReadDiagnostics", () => {
 
     untrusted.indexRows = Number.POSITIVE_INFINITY;
     const logged = toLoggableToolReadDiagnostics(untrusted);
-    expect(logged).toEqual({ steps: 2 });
+    expect(logged).toStrictEqual({ steps: 2 });
     const serialized = JSON.stringify(logged);
 
     for (const content of ["leave", "Leave", "member", "vol-1", "extra"]) {
@@ -229,25 +220,20 @@ describe("toLoggableToolReadDiagnostics", () => {
   });
 
   it("returns no fields for empty diagnostics", () => {
-    expect(toLoggableToolReadDiagnostics({})).toEqual({});
+    expect(toLoggableToolReadDiagnostics({})).toStrictEqual({});
   });
 });
 
 describe("toLoggableQuoteDiagnostics", () => {
   it("keeps quote flags and counts", () => {
-    expect(
-      toLoggableQuoteDiagnostics({
-        quotedHistoryIncluded: true,
-        quotedHtml: true,
-        quoteSourceBytes: 1234,
-        quoteRemovedNodes: 3,
-      })
-    ).toEqual({
+    const diagnostics = {
       quotedHistoryIncluded: true,
       quotedHtml: true,
       quoteSourceBytes: 1234,
       quoteRemovedNodes: 3,
-    });
+    };
+
+    expect(toLoggableQuoteDiagnostics(diagnostics)).toStrictEqual(diagnostics);
   });
 
   it("drops content, unknown reasons, and non-count numbers", () => {
@@ -263,17 +249,17 @@ describe("toLoggableQuoteDiagnostics", () => {
     );
 
     const logged = toLoggableQuoteDiagnostics(untrusted);
-    expect(logged).toEqual({ quotedHistoryIncluded: false });
+    expect(logged).toStrictEqual({ quotedHistoryIncluded: false });
     expect(JSON.stringify(logged)).not.toMatch(/luffy|feedback|body/i);
   });
 
   it("keeps the fixed failure reason", () => {
-    expect(
-      toLoggableQuoteDiagnostics({
-        quotedHistoryIncluded: false,
-        quoteFailureReason: "quote_missing_date",
-      })
-    ).toEqual({ quotedHistoryIncluded: false, quoteFailureReason: "quote_missing_date" });
+    const diagnostics = {
+      quotedHistoryIncluded: false,
+      quoteFailureReason: "quote_missing_date",
+    } as const;
+
+    expect(toLoggableQuoteDiagnostics(diagnostics)).toStrictEqual(diagnostics);
   });
 
   it("logs QuotedHistoryError by its allowlisted name and composition code only", () => {
@@ -312,7 +298,7 @@ describe("toLoggableSentZoneDiagnostics", () => {
         lineFound: true,
         reason: "October 28, 2026 2:30 PM",
       } as never)
-    ).toEqual({ quoteSentZoneSource: "default", quoteSentLineFound: true });
+    ).toStrictEqual({ quoteSentZoneSource: "default", quoteSentLineFound: true });
     expect(
       toLoggableSentZoneDiagnostics({
         source: "default",

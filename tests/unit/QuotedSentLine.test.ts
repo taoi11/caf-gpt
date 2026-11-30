@@ -5,6 +5,7 @@
  * offset of its zone-less Sent: line
  *
  * Top-level declarations:
+ * - wall: Interprets a zone-less test instant as UTC.
  * - parseOutlookSentLine suite: English and French formats, 12/24-hour clocks, invalid values
  * - learnSentOffset suite: 15-minute rounding, half-hour zones, DST, skew and range rejection
  * - findTopQuotedHeader suite: Plain-text, HTML-converted, French, label-alone, and nested layouts
@@ -20,6 +21,7 @@ import {
   parseOutlookSentLine,
 } from "../../src/email/utils/QuotedSentLine";
 
+/** Interprets a zone-less test instant as UTC. */
 const wall = (iso: string) => Date.parse(`${iso}Z`);
 
 describe("parseOutlookSentLine", () => {
@@ -161,6 +163,13 @@ describe("findTopQuotedHeader", () => {
     expect(findTopQuotedHeader(body)).toEqual({
       from: "CAF-GPT <agent@caf-gpt.com>",
       sent: "mercredi 28 octobre 2026 11:30",
+    });
+  });
+
+  it("finds the topmost From even when its Sent value is blank", () => {
+    expect(findTopQuotedHeader("From: CAF-GPT <agent@caf-gpt.com>\nSent:\n\n")).toEqual({
+      from: "CAF-GPT <agent@caf-gpt.com>",
+      sent: "",
     });
   });
 
