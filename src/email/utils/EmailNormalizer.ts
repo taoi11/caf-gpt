@@ -9,19 +9,13 @@
 
 import { z } from "zod";
 
-const emailInputSchema = z.string().min(1);
+const emailInputSchema = z.string();
 
-// Normalize email addresses for consistent comparisons
-// Handles formats: "user@domain.com", "Name <user@domain.com>", "<user@domain.com>"
+/** Trims/lowercases a bare or display-name email, returning empty for a non-string. */
 export function normalizeEmailAddress(email?: string | null): string {
-  const parsedEmail = emailInputSchema.safeParse(email);
+  const parsed = emailInputSchema.safeParse(email);
 
-  if (!parsedEmail.success) {
-    return "";
-  }
+  if (!parsed.success) return "";
 
-  const match = parsedEmail.data.match(/<([^>]+)>/);
-  const extracted = match ? match[1] : parsedEmail.data;
-
-  return extracted.toLowerCase().trim();
+  return (/<([^>]+)>/.exec(parsed.data)?.[1] ?? parsed.data).toLowerCase().trim();
 }

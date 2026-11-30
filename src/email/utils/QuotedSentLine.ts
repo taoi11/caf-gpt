@@ -9,6 +9,7 @@
  * Top-level declarations:
  * - QUOTED_SENT_MIN_OFFSET_MINUTES / QUOTED_SENT_MAX_OFFSET_MINUTES: Range of real UTC offsets
  * - QUOTED_SENT_MAX_SKEW_MINUTES: Largest distance from a 15-minute offset still accepted as a match
+ * - indexDateLabels: Indexes English and French date label aliases
  * - QuotedHeaderBlock: From and Sent values of the topmost quoted header block
  * - findTopQuotedHeader: Finds the topmost quoted From/Sent header block in an email body
  * - normalizeLine: Normalizes one body line (non-breaking spaces, quote and bold markers)
@@ -47,52 +48,21 @@ export interface QuotedHeaderBlock {
 const FROM_LABEL = /^(?:from|de)\s*:\s*(.*)$/i;
 const SENT_LABEL = /^(?:sent|date|envoy[ée])\s*:\s*(.*)$/i;
 
-const MONTHS: ReadonlyMap<string, number> = new Map([
-  ["january", 0],
-  ["february", 1],
-  ["march", 2],
-  ["april", 3],
-  ["may", 4],
-  ["june", 5],
-  ["july", 6],
-  ["august", 7],
-  ["september", 8],
-  ["october", 9],
-  ["november", 10],
-  ["december", 11],
-  ["janvier", 0],
-  ["février", 1],
-  ["fevrier", 1],
-  ["mars", 2],
-  ["avril", 3],
-  ["mai", 4],
-  ["juin", 5],
-  ["juillet", 6],
-  ["août", 7],
-  ["aout", 7],
-  ["septembre", 8],
-  ["octobre", 9],
-  ["novembre", 10],
-  ["décembre", 11],
-  ["decembre", 11],
-]);
+/** Indexes space-delimited date labels, with slash-delimited spellings sharing an index. */
+function indexDateLabels(labels: string): ReadonlyMap<string, number> {
+  return new Map(
+    labels.split(" ").flatMap((group, index) => group.split("/").map((label) => [label, index]))
+  );
+}
 
-const WEEKDAYS: ReadonlyMap<string, number> = new Map([
-  ["sunday", 0],
-  ["monday", 1],
-  ["tuesday", 2],
-  ["wednesday", 3],
-  ["thursday", 4],
-  ["friday", 5],
-  ["saturday", 6],
-  ["dimanche", 0],
-  ["lundi", 1],
-  ["mardi", 2],
-  ["mercredi", 3],
-  ["jeudi", 4],
-  ["vendredi", 5],
-  ["samedi", 6],
-]);
+const MONTHS = indexDateLabels(
+  "january/janvier february/février/fevrier march/mars april/avril may/mai june/juin " +
+    "july/juillet august/août/aout september/septembre october/octobre november/novembre december/décembre/decembre"
+);
+
+const WEEKDAYS = indexDateLabels(
+  "sunday/dimanche monday/lundi tuesday/mardi wednesday/mercredi thursday/jeudi friday/vendredi saturday/samedi"
+);
 
 const WEEKDAY_PREFIX = /^([a-zà-ÿ]+)\.?,?\s+(.*)$/;
 
@@ -130,12 +100,7 @@ function labelValue(lines: string[], index: number, inline: string): LabelValue 
   return { value: "", index };
 }
 
-/**
- * Finds the topmost quoted header block: a From/De label followed within a few lines by a
- * Sent/Envoyé/Date label (before any other From label). This is the block the user's own client
- * wrote for the message they replied to; deeper blocks were written by earlier senders.
- * @param body - Plain-text email body (or HTML converted to text)
- */
+/** Finds the topmost From/De with a nearby Sent/Envoyé/Date before the next From/De. */
 export function findTopQuotedHeader(body: string): QuotedHeaderBlock | undefined {
   const lines = body.split(/\r?\n/).map(normalizeLine);
 
@@ -165,12 +130,7 @@ interface TrailingGroup {
   inner: string;
 }
 
-/**
- * Splits a trailing `<…>` (or, when allowed, `(…)`) group off a lowercased From value. The group
- * must close the value, and its inner text cannot contain another opener of the same kind.
- * @param value - Lowercased, trimmed text
- * @param openers - Group openers to accept
- */
+/** Splits the final allowed bracketed group from a lowercase From value at the last opener. */
 function splitTrailingGroup(value: string, openers: string): TrailingGroup | undefined {
   const opener = value.endsWith(">") ? "<" : value.endsWith(")") ? "(" : undefined;
 
@@ -182,24 +142,14 @@ function splitTrailingGroup(value: string, openers: string): TrailingGroup | und
   return { outer: value.slice(0, start).trim(), inner: value.slice(start + 1, -1).trim() };
 }
 
-/**
- * Checks one mailbox token against CAF-GPT's addresses: the bare address, or a `mailto:` link
- * (any case, query ignored). Anything else, including a longer address, does not match.
- * @param token - Lowercased mailbox token
- * @param selfAddresses - CAF-GPT's own normalized addresses
- */
+/** Matches only a configured mailbox token, ignoring the mailto prefix and query. */
 function isSelfAddressToken(token: string, selfAddresses: readonly string[]): boolean {
   const address = token.replace(/^mailto:/, "").replace(/\?.*$/, "");
 
   return selfAddresses.some((own) => address === own.toLowerCase());
 }
 
-/**
- * Checks a mailbox (the bracketed or bare address part) against CAF-GPT's addresses. A linked
- * address converted to text, `mailto:addr (addr)`, matches only when both halves are ours.
- * @param mailbox - Lowercased mailbox text
- * @param selfAddresses - CAF-GPT's own normalized addresses
- */
+/** For html-to-text’s linked mailbox pair, requires both halves to match our addresses. */
 function isSelfMailbox(mailbox: string, selfAddresses: readonly string[]): boolean {
   const linked = splitTrailingGroup(mailbox, "(");
 
@@ -213,39 +163,22 @@ function isSelfMailbox(mailbox: string, selfAddresses: readonly string[]): boole
   return isSelfAddressToken(mailbox, selfAddresses);
 }
 
-/**
- * Checks whether a quoted From value is CAF-GPT itself: the CAF-GPT display name or one of its
- * own sending addresses, as `Name`, `Name <addr>`, a bare or `mailto:` address, or the
- * `Name (addr)` form html-to-text writes for a linked sender (any of these in English or French
- * Outlook headers, which share the From value format).
- * @param from - Quoted From value, e.g. `CAF-GPT <agent@caf-gpt.com>`
- * @param selfAddresses - CAF-GPT's own normalized addresses
- */
+/** Matches CAF-GPT’s display name or own mailbox (bare, angled, mailto, or linked). */
 export function isSelfQuotedSender(from: string, selfAddresses: readonly string[]): boolean {
   const value = from.toLowerCase().trim();
   const group = splitTrailingGroup(value, "<(");
-  const name = (group ? group.outer : value).replace(/["']/g, "").trim();
+  const name = (group?.outer ?? value).replace(/["']/g, "").trim();
 
   if (name === "caf-gpt") return true;
 
-  return isSelfMailbox(group ? group.inner : value, selfAddresses);
+  return isSelfMailbox(group?.inner ?? value, selfAddresses);
 }
 
-/**
- * Parses an Outlook Sent: value (English or French, optional weekday, 12- or 24-hour clock) and
- * returns its wall-clock time as epoch milliseconds read as if it were UTC. Returns undefined for
- * anything else, including an impossible date or a weekday that does not match the date.
- * @param value - Quoted Sent: value, e.g. `Wednesday, October 28, 2026 11:29 AM`
- */
+/** Returns wall-clock milliseconds as UTC for valid English/French Outlook Sent values. */
 export function parseOutlookSentLine(value: string): number | undefined {
   if (value.length > SENT_VALUE_MAX_LENGTH) return undefined;
 
-  let text = value
-    .normalize("NFC")
-    .toLowerCase()
-    .replace(/[\u00a0\u2007\u202f]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  let text = value.normalize("NFC").toLowerCase().replace(/\s+/g, " ").trim();
 
   let weekday: number | undefined;
   const prefix = WEEKDAY_PREFIX.exec(text);
@@ -255,25 +188,13 @@ export function parseOutlookSentLine(value: string): number | undefined {
     text = prefix[2];
   }
 
-  let monthName: string;
-  let day: number;
-  let rest: RegExpExecArray;
   const monthFirst = MONTH_FIRST.exec(text);
-  const dayFirst = monthFirst ? null : DAY_FIRST.exec(text);
+  const rest = monthFirst ?? DAY_FIRST.exec(text);
 
-  if (monthFirst) {
-    monthName = monthFirst[1];
-    day = Number(monthFirst[2]);
-    rest = monthFirst;
-  } else if (dayFirst) {
-    monthName = dayFirst[2];
-    day = Number(dayFirst[1]);
-    rest = dayFirst;
-  } else {
-    return undefined;
-  }
+  if (!rest) return undefined;
 
-  const month = MONTHS.get(monthName);
+  const month = MONTHS.get(rest[monthFirst ? 1 : 2]);
+  const day = Number(rest[monthFirst ? 2 : 1]);
   const year = Number(rest[3]);
   let hour = Number(rest[4]);
   const minute = Number(rest[5]);
@@ -298,13 +219,7 @@ export function parseOutlookSentLine(value: string): number | undefined {
   return wallMs;
 }
 
-/**
- * Learns the user's UTC offset: quoted wall-clock time minus the real UTC send time, rounded to
- * the nearest 15 minutes. Returns undefined when the two cannot be the same message (outside real
- * UTC offsets, or more than QUOTED_SENT_MAX_SKEW_MINUTES from a 15-minute step).
- * @param quotedWallMs - parseOutlookSentLine result
- * @param sentAtMs - Real UTC send time CAF-GPT stored for that reply
- */
+/** Learns a 15-minute rounded offset from quoted and real send times, with skew/range caps. */
 export function learnSentOffset(quotedWallMs: number, sentAtMs: number): number | undefined {
   const rawMinutes = (quotedWallMs - sentAtMs) / 60_000;
   const offset = Math.round(rawMinutes / 15) * 15;

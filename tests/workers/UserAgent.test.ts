@@ -1,39 +1,35 @@
 /**
- * tests/workers/UserAgent.test.ts
- *
- * Workers runtime integration tests for the UserAgent Durable Object and top-level email boundary
- *
- * Top-level declarations:
- * - UserAgent routing suite: Verifies sender-keyed routing and fail-closed configuration
- * - UserAgent processing suite: Verifies SDK reply-all, sender-only errors, memory timing, reply
- *   bodies with Outlook-style quoted history (signature above the quote, chain carried forward,
- *   fail-loud on a missing Date), the Sent: offset learned from the user's own quote of our reply
- *   (default, learned, saved and reused, retention), subject/threading headers, and DO-stored
- *   thread context
- * - getUserAgentStub: Gets a per-sender UserAgent Durable Object stub
- * - getEmailBinding: Gets the UserAgent's structured Email Service binding
- * - mockPrimeFoo: Replaces Prime Foo processing through its public method contract
- * - mockSuccessfulSchedule: Replaces durable scheduling with a faithful delayed schedule
- * - createAgentEmail: Builds a mock AgentEmail with configurable RFC and envelope recipients
- * - createRoutingMessage: Builds a mock top-level Email Worker message
- * - buildRawEmail: Builds raw MIME fixtures (Date by default, optional HTML part) without
- *   propagating Bcc into parsed data
+ * tests/workers/UserAgent.test.ts — routing, Outlook replies, thread retention and durable memory integration tests.
+ * - PrimeCoordinatorCallOptions: Mock call surface for Prime Foo's research tool.
+ * - deliverReply: Runs a single successful delivery fixture and returns its sent message.
  */
 
 /// <reference types="@cloudflare/vitest-pool-workers/types" />
 
-import { createExecutionContext, reset, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import type { AgentEmail } from "agents/email";
-import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AgentCoordinator } from "../../src/agents/AgentCoordinator";
 import { MemoryFooAgent } from "../../src/agents/sub-agents";
-import { getUserAgentId, type UserAgent } from "../../src/agents/UserAgent";
+import { getUserAgentId } from "../../src/agents/UserAgent";
 import { MEMORY_VERSION_RETENTION_MS } from "../../src/agents/memoryPolicy";
 import worker, { createUserAgentResolver } from "../../src/index";
+import {
+  type AgentEmailOptions,
+  createAgentEmail,
+  createMockSchedule,
+  createRoutingMessage,
+  getEmailBinding,
+  mockBindingSend,
+  mockPrimeFoo,
+  mockSuccessfulReply,
+  runAsUser,
+  mockSuccessfulSchedule,
+} from "./fixtures";
 
 const mockGenerateText = vi.fn();
+const memoryTask = { emailContext: "Subject: Test\n\nUser details", agentReply: "Agent reply" };
 
 beforeEach(() => {
   const createCoordinator = AgentCoordinator.create;
@@ -52,10 +48,7 @@ describe("UserAgent email routing", () => {
   it("routes authorized direct mail to a full-email UserAgent id", async () => {
     const resolver = createUserAgentResolver(env);
 
-    const message = createRoutingMessage({
-      from: "Test@forces.gc.ca",
-      to: "agent@caf-gpt.com",
-    });
+    const message = createRoutingMessage("Test@forces.gc.ca");
 
     await expect(resolver(message, env)).resolves.toEqual({
       agentName: "UserAgent",
@@ -66,15 +59,11 @@ describe("UserAgent email routing", () => {
   it("ignores agent routing headers and routes by the authorized envelope sender", async () => {
     const resolver = createUserAgentResolver(env);
 
-    const message = createRoutingMessage({
-      from: "test@forces.gc.ca",
-      to: "agent@caf-gpt.com",
-      headers: {
-        "X-Agent-Name": "other-agent",
-        "X-Agent-ID": getUserAgentId("victim@forces.gc.ca"),
-        "X-Agent-Sig": "forged",
-        "X-Agent-Sig-Ts": "1",
-      },
+    const message = createRoutingMessage("test@forces.gc.ca", {
+      "X-Agent-Name": "other-agent",
+      "X-Agent-ID": getUserAgentId("victim@forces.gc.ca"),
+      "X-Agent-Sig": "forged",
+      "X-Agent-Sig-Ts": "1",
     });
 
     await expect(resolver(message, env)).resolves.toEqual({
@@ -86,10 +75,7 @@ describe("UserAgent email routing", () => {
   it("drops unauthorized direct mail before it reaches an Agent", async () => {
     const resolver = createUserAgentResolver(env);
 
-    const message = createRoutingMessage({
-      from: "intruder@example.com",
-      to: "agent@caf-gpt.com",
-    });
+    const message = createRoutingMessage("intruder@example.com");
 
     await expect(resolver(message, env)).resolves.toBeNull();
   });
@@ -97,15 +83,9 @@ describe("UserAgent email routing", () => {
   it("routes the exact approved external sender without authorizing its domain", async () => {
     const resolver = createUserAgentResolver(env);
 
-    const approvedMessage = createRoutingMessage({
-      from: "munshi@dhaliwal.info",
-      to: "agent@caf-gpt.com",
-    });
+    const approvedMessage = createRoutingMessage("munshi@dhaliwal.info");
 
-    const adjacentMessage = createRoutingMessage({
-      from: "other@dhaliwal.info",
-      to: "agent@caf-gpt.com",
-    });
+    const adjacentMessage = createRoutingMessage("other@dhaliwal.info");
 
     await expect(resolver(approvedMessage, env)).resolves.toEqual({
       agentName: "UserAgent",
@@ -114,30 +94,13 @@ describe("UserAgent email routing", () => {
     await expect(resolver(adjacentMessage, env)).resolves.toBeNull();
   });
 
-  it("fails closed before routing when the email binding is missing", async () => {
-    const message = createRoutingMessage({
-      from: "test@forces.gc.ca",
-      to: "agent@caf-gpt.com",
-    });
-
-    const boundaryEnv = { ...env };
-    Reflect.deleteProperty(boundaryEnv, "EMAIL");
-
-    await expect(
-      worker.email(message, boundaryEnv, createExecutionContext())
-    ).resolves.toBeUndefined();
-    expect(message.setReject).toHaveBeenCalledOnce();
-    expect(message.setReject).toHaveBeenCalledWith("Service temporarily unavailable");
-  });
-
-  it("rejects and returns on top-level routing failures", async () => {
-    const message = createRoutingMessage({
-      from: "test@forces.gc.ca",
-      to: "agent@caf-gpt.com",
-    });
-
+  it.each([
+    ["fails closed before routing when the email binding is missing", "EMAIL"],
+    ["rejects and returns on top-level routing failures", "UserAgent"],
+  ])("%s", async (_label, binding) => {
+    const message = createRoutingMessage("test@forces.gc.ca");
     const brokenEnv = { ...env };
-    Reflect.deleteProperty(brokenEnv, "UserAgent");
+    Reflect.deleteProperty(brokenEnv, binding);
 
     await expect(
       worker.email(message, brokenEnv, createExecutionContext())
@@ -149,10 +112,7 @@ describe("UserAgent email routing", () => {
 
 describe("UserAgent email processing", () => {
   it("uses Agent.sendEmail for Outlook-style reply-all and schedules memory", async () => {
-    const stub = getUserAgentStub("test@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const sentMessages: StructuredEmailMessage[] = [];
+    const result = await runAsUser("test@forces.gc.ca", async (instance) => {
       vi.spyOn(env.AI, "run").mockRejectedValue(new Error("Unexpected classification request"));
 
       const processWithPrimeFoo = vi.fn<AgentCoordinator["processWithPrimeFoo"]>(
@@ -163,9 +123,7 @@ describe("UserAgent email processing", () => {
         })
       );
 
-      const email = createAgentEmail({
-        envelopeFrom: "test@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
+      const email = createAgentEmail("test@forces.gc.ca", {
         from: "Spoofed Admin <luffy@luffy.email>",
         replyTo: ["TEST@forces.gc.ca", "outside@example.com"],
         to: ["agent@caf-gpt.com", "test@forces.gc.ca", "ally@forces.gc.ca"],
@@ -181,23 +139,19 @@ describe("UserAgent email processing", () => {
 
       instance.setState({ memory: "remembered preference", versions: [] });
       const agentSendEmail = vi.spyOn(instance, "sendEmail");
-      vi.spyOn(getEmailBinding(instance), "send").mockImplementation(async (message) => {
-        sentMessages.push(message);
-
-        return { messageId: "structured-reply" };
-      });
+      const bindingSend = mockBindingSend(instance);
       const schedule = mockSuccessfulSchedule(instance, "schedule-1");
       mockPrimeFoo(processWithPrimeFoo);
 
       await instance.onEmail(email);
 
       return {
-        inboundReplyCount: getReplyCalls(email).length,
+        inboundReplyCount: email.reply.mock.calls.length,
         schedules: schedule.mock.calls,
-        sentMessages,
+        sentMessages: bindingSend.mock.calls.map(([message]) => message),
         primeFooCalls: processWithPrimeFoo.mock.calls,
         agentSendCalls: agentSendEmail.mock.calls.length,
-        rawReadCalls: getRawCalls(email).length,
+        rawReadCalls: email.getRaw.mock.calls.length,
       };
     });
 
@@ -236,22 +190,12 @@ describe("UserAgent email processing", () => {
   });
 
   it("swallows rejected memory scheduling after a successful structured send", async () => {
-    const stub = getUserAgentStub("schedule-failure@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const email = createAgentEmail({
-        envelopeFrom: "schedule-failure@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
-        from: "schedule-failure@forces.gc.ca",
-        to: ["agent@caf-gpt.com"],
-        subject: "Question",
-        body: "Body",
+    const result = await runAsUser("schedule-failure@forces.gc.ca", async (instance) => {
+      const email = createAgentEmail("schedule-failure@forces.gc.ca", {
         messageId: "<schedule-failure@forces.gc.ca>",
       });
 
-      const bindingSend = vi
-        .spyOn(getEmailBinding(instance), "send")
-        .mockResolvedValue({ messageId: "structured-reply" });
+      const bindingSend = mockBindingSend(instance, "structured-reply");
 
       const schedule = vi
         .spyOn(instance, "schedule")
@@ -269,7 +213,7 @@ describe("UserAgent email processing", () => {
       return {
         sends: bindingSend.mock.calls.length,
         schedules: schedule.mock.calls.length,
-        replies: getReplyCalls(email).length,
+        replies: email.reply.mock.calls.length,
       };
     });
 
@@ -277,29 +221,19 @@ describe("UserAgent email processing", () => {
   });
 
   it("uses the pacenote envelope recipient as sender, Reply-To, and AI context", async () => {
-    const stub = getUserAgentStub("pacenote-user@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const sentMessages: StructuredEmailMessage[] = [];
-
+    const result = await runAsUser("pacenote-user@forces.gc.ca", async (instance) => {
       const processWithPrimeFoo = vi.fn<AgentCoordinator["processWithPrimeFoo"]>(async () => ({
         shouldRespond: true,
         content: "<p>Feedback note</p>",
       }));
 
-      vi.spyOn(getEmailBinding(instance), "send").mockImplementation(async (message) => {
-        sentMessages.push(message);
-
-        return { messageId: "structured-reply" };
-      });
+      const bindingSend = mockBindingSend(instance);
       mockSuccessfulSchedule(instance, "schedule-1");
       mockPrimeFoo(processWithPrimeFoo);
 
       await instance.onEmail(
-        createAgentEmail({
-          envelopeFrom: "pacenote-user@forces.gc.ca",
+        createAgentEmail("pacenote-user@forces.gc.ca", {
           envelopeTo: "pacenote@caf-gpt.com",
-          from: "pacenote-user@forces.gc.ca",
           to: ["forwarder@forces.gc.ca"],
           subject: "Feedback note",
           body: "Write a feedback note.",
@@ -307,7 +241,10 @@ describe("UserAgent email processing", () => {
         })
       );
 
-      return { sentMessages, primeFooCalls: processWithPrimeFoo.mock.calls };
+      return {
+        sentMessages: bindingSend.mock.calls.map(([message]) => message),
+        primeFooCalls: processWithPrimeFoo.mock.calls,
+      };
     });
 
     expect(result.primeFooCalls[0][0]).toContain("Envelope-To: pacenote@caf-gpt.com");
@@ -321,14 +258,10 @@ describe("UserAgent email processing", () => {
   });
 
   it("passes canonical threading through Agent.sendEmail without signatures", async () => {
-    const stub = getUserAgentStub("threaded-output@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const result = await runAsUser("threaded-output@forces.gc.ca", async (instance) => {
       const agentSendEmail = vi.spyOn(instance, "sendEmail");
 
-      const bindingSend = vi
-        .spyOn(getEmailBinding(instance), "send")
-        .mockResolvedValue({ messageId: "direct-binding" });
+      const bindingSend = mockBindingSend(instance, "direct-binding");
 
       mockSuccessfulSchedule(instance, "schedule-1");
       mockPrimeFoo(
@@ -339,13 +272,8 @@ describe("UserAgent email processing", () => {
       );
 
       await instance.onEmail(
-        createAgentEmail({
-          envelopeFrom: "threaded-output@forces.gc.ca",
-          envelopeTo: "agent@caf-gpt.com",
-          from: "threaded-output@forces.gc.ca",
-          to: ["agent@caf-gpt.com"],
+        createAgentEmail("threaded-output@forces.gc.ca", {
           subject: "Threaded",
-          body: "Body",
           messageId: "<original@forces.gc.ca>",
           headers: { references: "<root@forces.gc.ca>" },
         })
@@ -369,8 +297,6 @@ describe("UserAgent email processing", () => {
   });
 
   it("adds a child Thread-Index and Thread-Topic so Exchange groups the reply", async () => {
-    const stub = getUserAgentStub("outlook-thread@forces.gc.ca");
-
     const parentIndex = btoa(
       String.fromCharCode(
         0x01,
@@ -383,29 +309,16 @@ describe("UserAgent email processing", () => {
       )
     );
 
-    const delivered = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const bindingSend = vi
-        .spyOn(getEmailBinding(instance), "send")
-        .mockResolvedValue({ messageId: "outlook-threaded" });
-
-      mockSuccessfulSchedule(instance, "schedule-1");
-      mockPrimeFoo(vi.fn(async () => ({ shouldRespond: true, content: "Response" })));
-
-      await instance.onEmail(
-        createAgentEmail({
-          envelopeFrom: "outlook-thread@forces.gc.ca",
-          envelopeTo: "agent@caf-gpt.com",
-          from: "outlook-thread@forces.gc.ca",
-          to: ["agent@caf-gpt.com"],
-          subject: "feedback note please",
-          body: "Body",
-          messageId: "<outlook-original@forces.gc.ca>",
-          headers: { "thread-index": parentIndex, "thread-topic": "feedback note please" },
-        })
-      );
-
-      return bindingSend.mock.calls[0][0];
-    });
+    const delivered = await deliverReply(
+      "outlook-thread@forces.gc.ca",
+      {
+        subject: "feedback note please",
+        messageId: "<outlook-original@forces.gc.ca>",
+        headers: { "thread-index": parentIndex, "thread-topic": "feedback note please" },
+      },
+      "Response",
+      "outlook-threaded"
+    );
 
     const childIndex = atob(delivered.headers?.["Thread-Index"] ?? "");
     expect(childIndex).toHaveLength(27);
@@ -450,75 +363,57 @@ describe("UserAgent email processing", () => {
       "<root@forces.gc.ca> <next@forces.gc.ca> <filter-current@forces.gc.ca>",
     ],
   ])("%s", async (_label, sender, headers, messageId, expectedReferences) => {
-    const stub = getUserAgentStub(sender);
-
-    const delivered = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const bindingSend = vi
-        .spyOn(getEmailBinding(instance), "send")
-        .mockResolvedValue({ messageId: "threaded-reply" });
-
-      mockSuccessfulSchedule(instance, "schedule-1");
-      mockPrimeFoo(vi.fn(async () => ({ shouldRespond: true, content: "Response" })));
-
-      await instance.onEmail(
-        createAgentEmail({
-          envelopeFrom: sender,
-          envelopeTo: "agent@caf-gpt.com",
-          from: sender,
-          to: ["agent@caf-gpt.com"],
-          subject: "Threading",
-          body: "Body",
-          messageId,
-          headers,
-        })
-      );
-
-      return bindingSend.mock.calls[0][0];
-    });
+    const delivered = await deliverReply(
+      sender,
+      {
+        subject: "Threading",
+        messageId,
+        headers,
+      },
+      "Response",
+      "threaded-reply"
+    );
 
     expect(delivered.headers?.References).toBe(expectedReferences);
   });
 
+  it("keeps exactly 1000 characters of newest References and stops at the first oversized prefix", async () => {
+    const messageId = "<current@forces.gc.ca>";
+    const recent = `<${"n".repeat(962)}@forces.gc.ca>`;
+
+    const delivered = await deliverReply("thread-limit@forces.gc.ca", {
+      messageId,
+      headers: { references: `<oldest@forces.gc.ca> <older@forces.gc.ca> ${recent}` },
+    });
+
+    expect(delivered.headers?.References).toBe(`${recent} ${messageId}`);
+    expect(delivered.headers?.References).toHaveLength(1000);
+  });
+
   it("quotes the inbound email below the answer and signature in Outlook's layout", async () => {
     const sender = "quote-layout@forces.gc.ca";
-    const stub = getUserAgentStub(sender);
 
     const signature =
       '<div class="MsoNormal">\n<br><br>\nCAF-GPT<br>\nSource Code:<br>\n<pre><code>https://github.com/taoi11/caf-gpt</code></pre>\nHow to use CAF-GPT:<br>\n<pre><code>https://caf-gpt.com</code></pre>\n</div>';
 
-    const delivered = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const bindingSend = vi
-        .spyOn(getEmailBinding(instance), "send")
-        .mockResolvedValue({ messageId: "quote-reply" });
-
-      mockSuccessfulSchedule(instance, "schedule-1");
-      mockPrimeFoo(
-        vi.fn(async () => ({
-          shouldRespond: true,
-          content: `<p>Here is your note.</p>\n${signature}`,
-        }))
-      );
-
-      await instance.onEmail(
-        createAgentEmail({
-          envelopeFrom: sender,
-          envelopeTo: "agent@caf-gpt.com",
-          from: `"Dhaliwal, MCpl Luffy" <${sender}>`,
-          to: ["CAF-GPT <agent@caf-gpt.com>"],
-          cc: ["Ally Person <ally@forces.gc.ca>"],
-          subject: "RE: Re: Feedback note for Cpl Example",
-          body: "Original request narrative UNIQUE-ORIGINAL-BODY",
-          date: "Wed, 28 Oct 2026 17:29:00 +0000",
-          messageId: "<current@forces.gc.ca>",
-          headers: {
-            references: "<root@forces.gc.ca> <parent@forces.gc.ca>",
-            "in-reply-to": "<parent@forces.gc.ca>",
-          },
-        })
-      );
-
-      return bindingSend.mock.calls[0][0];
-    });
+    const delivered = await deliverReply(
+      sender,
+      {
+        from: `"Dhaliwal, MCpl Luffy" <${sender}>`,
+        to: ["CAF-GPT <agent@caf-gpt.com>"],
+        cc: ["Ally Person <ally@forces.gc.ca>"],
+        subject: "RE: Re: Feedback note for Cpl Example",
+        body: "Original request narrative UNIQUE-ORIGINAL-BODY",
+        date: "Wed, 28 Oct 2026 17:29:00 +0000",
+        messageId: "<current@forces.gc.ca>",
+        headers: {
+          references: "<root@forces.gc.ca> <parent@forces.gc.ca>",
+          "in-reply-to": "<parent@forces.gc.ca>",
+        },
+      },
+      `<p>Here is your note.</p>\n${signature}`,
+      "quote-reply"
+    );
 
     expect(delivered.subject).toBe("Re: Feedback note for Cpl Example");
     // Threading headers are unchanged by the quote.
@@ -561,29 +456,19 @@ describe("UserAgent email processing", () => {
 
   it("learns the Sent: offset from the user's quote of our reply, saves it, and reuses it", async () => {
     const sender = "sent-offset@forces.gc.ca";
-    const stub = getUserAgentStub(sender);
 
-    const runTurn = (
-      nowIso: string,
-      outboundId: string,
-      fields: Partial<Parameters<typeof createAgentEmail>[0]>
-    ) =>
-      runInDurableObject(stub, async (instance: UserAgent) => {
+    const runTurn = (nowIso: string, outboundId: string, fields: Partial<AgentEmailOptions>) =>
+      runAsUser(sender, async (instance) => {
         vi.spyOn(Date, "now").mockReturnValue(Date.parse(nowIso));
 
-        const send = vi
-          .spyOn(getEmailBinding(instance), "send")
-          .mockResolvedValue({ messageId: outboundId });
+        const send = mockBindingSend(instance, outboundId);
 
         mockSuccessfulSchedule(instance, "schedule-1");
         // SAFETY: scheduleEvery resolves a Schedule; UserAgent ignores it, and the fixture is a complete one.
         vi.spyOn(instance, "scheduleEvery").mockResolvedValue(createMockSchedule("prune") as never);
         mockPrimeFoo(vi.fn(async () => ({ shouldRespond: true, content: "<p>Ok</p>" })));
         await instance.onEmail(
-          createAgentEmail({
-            envelopeFrom: sender,
-            envelopeTo: "agent@caf-gpt.com",
-            from: sender,
+          createAgentEmail(sender, {
             to: ["CAF-GPT <agent@caf-gpt.com>"],
             subject: "Leave",
             body: "First question",
@@ -655,7 +540,7 @@ describe("UserAgent email processing", () => {
     expect(third.text).toContain("Sent: October 28, 2026 3:00 PM");
 
     // Send times and the saved offset follow ThreadHistory's 30-day retention.
-    const expired = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const expired = await runAsUser(sender, async (instance) => {
       vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-28T18:02:00Z"));
       await instance.runThreadHistoryPrune(undefined, { id: "missing" });
 
@@ -674,7 +559,6 @@ describe("UserAgent email processing", () => {
 
   it("carries a multi-level Outlook chain forward from the inbound HTML body", async () => {
     const sender = "quote-chain@forces.gc.ca";
-    const stub = getUserAgentStub(sender);
 
     const inboundHtml = [
       "<html><head><style>p{color:red}</style></head><body>",
@@ -689,29 +573,17 @@ describe("UserAgent email processing", () => {
       "</body></html>",
     ].join("\n");
 
-    const delivered = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const bindingSend = vi
-        .spyOn(getEmailBinding(instance), "send")
-        .mockResolvedValue({ messageId: "chain-reply" });
-
-      mockSuccessfulSchedule(instance, "schedule-1");
-      mockPrimeFoo(vi.fn(async () => ({ shouldRespond: true, content: "<p>LEVEL-4 answer</p>" })));
-
-      await instance.onEmail(
-        createAgentEmail({
-          envelopeFrom: sender,
-          envelopeTo: "agent@caf-gpt.com",
-          from: sender,
-          to: ["agent@caf-gpt.com"],
-          subject: "RE: Re: chain",
-          body: "LEVEL-3 newest ask\n\nFrom: CAF-GPT\nLEVEL-2 our earlier answer\n\nLEVEL-1 original ask",
-          html: inboundHtml,
-          messageId: "<chain-3@forces.gc.ca>",
-        })
-      );
-
-      return bindingSend.mock.calls[0][0];
-    });
+    const delivered = await deliverReply(
+      sender,
+      {
+        subject: "RE: Re: chain",
+        body: "LEVEL-3 newest ask\n\nFrom: CAF-GPT\nLEVEL-2 our earlier answer\n\nLEVEL-1 original ask",
+        html: inboundHtml,
+        messageId: "<chain-3@forces.gc.ca>",
+      },
+      "<p>LEVEL-4 answer</p>",
+      "chain-reply"
+    );
 
     const html = delivered.html ?? "";
 
@@ -735,24 +607,13 @@ describe("UserAgent email processing", () => {
 
   it("fails loudly with the funny error reply instead of sending without the quote", async () => {
     const sender = "quote-fail@forces.gc.ca";
-    const stub = getUserAgentStub(sender);
 
-    const sent = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const bindingSend = vi
-        .spyOn(getEmailBinding(instance), "send")
-        .mockResolvedValue({ messageId: "error-reply" });
-
-      mockSuccessfulSchedule(instance, "schedule-1");
-      mockPrimeFoo(vi.fn(async () => ({ shouldRespond: true, content: "<p>UNQUOTED-ANSWER</p>" })));
+    const sent = await runAsUser(sender, async (instance) => {
+      const bindingSend = mockSuccessfulReply(instance, "<p>UNQUOTED-ANSWER</p>", "error-reply");
 
       await instance.onEmail(
-        createAgentEmail({
-          envelopeFrom: sender,
-          envelopeTo: "agent@caf-gpt.com",
-          from: sender,
-          to: ["agent@caf-gpt.com"],
+        createAgentEmail(sender, {
           subject: "No date",
-          body: "Body",
           date: null,
           messageId: "<no-date@forces.gc.ca>",
         })
@@ -769,10 +630,9 @@ describe("UserAgent email processing", () => {
 
   it("keeps prior-turn context for Prime Foo on the user's next reply in the thread", async () => {
     const sender = "thread-memory@forces.gc.ca";
-    const stub = getUserAgentStub(sender);
 
-    const contexts = await runInDurableObject(stub, async (instance: UserAgent) => {
-      vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({ messageId: "reply" });
+    const contexts = await runAsUser(sender, async (instance) => {
+      mockBindingSend(instance, "reply");
       mockSuccessfulSchedule(instance, "schedule-1");
 
       const primeFoo = vi.fn<AgentCoordinator["processWithPrimeFoo"]>(async () => ({
@@ -782,16 +642,8 @@ describe("UserAgent email processing", () => {
 
       mockPrimeFoo(primeFoo);
 
-      const base = {
-        envelopeFrom: sender,
-        envelopeTo: "agent@caf-gpt.com",
-        from: sender,
-        to: ["agent@caf-gpt.com"],
-      };
-
       await instance.onEmail(
-        createAgentEmail({
-          ...base,
+        createAgentEmail(sender, {
           subject: "Feedback note",
           body: "Pte Smith led the vehicle recovery TURN-ONE-NARRATIVE",
           messageId: "<turn1@forces.gc.ca>",
@@ -799,8 +651,7 @@ describe("UserAgent email processing", () => {
       );
       // Outlook's reply to our message: References keeps turn 1, In-Reply-To is our reply's id.
       await instance.onEmail(
-        createAgentEmail({
-          ...base,
+        createAgentEmail(sender, {
           subject: "RE: Feedback note",
           body: "Sgt TURN-TWO-ANSWER",
           messageId: "<turn2@forces.gc.ca>",
@@ -811,8 +662,7 @@ describe("UserAgent email processing", () => {
         })
       );
       await instance.onEmail(
-        createAgentEmail({
-          ...base,
+        createAgentEmail(sender, {
           subject: "RE: Feedback note",
           body: "Make it shorter TURN-THREE",
           messageId: "<turn3@forces.gc.ca>",
@@ -824,8 +674,7 @@ describe("UserAgent email processing", () => {
         })
       );
       await instance.onEmail(
-        createAgentEmail({
-          ...base,
+        createAgentEmail(sender, {
           subject: "Unrelated",
           body: "New topic UNRELATED",
           messageId: "<other@forces.gc.ca>",
@@ -854,11 +703,9 @@ describe("UserAgent email processing", () => {
     const owner = "thread-owner@forces.gc.ca";
     const other = "thread-other@forces.gc.ca";
 
-    const runTurn = (sender: string, fields: Partial<Parameters<typeof createAgentEmail>[0]>) =>
-      runInDurableObject(getUserAgentStub(sender), async (instance: UserAgent) => {
-        vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({
-          messageId: `out-${sender}`,
-        });
+    const runTurn = (sender: string, fields: Partial<AgentEmailOptions>) =>
+      runAsUser(sender, async (instance) => {
+        mockBindingSend(instance, `out-${sender}`);
         mockSuccessfulSchedule(instance, "schedule-1");
 
         const primeFoo = vi.fn<AgentCoordinator["processWithPrimeFoo"]>(async () => ({
@@ -868,13 +715,8 @@ describe("UserAgent email processing", () => {
 
         mockPrimeFoo(primeFoo);
         await instance.onEmail(
-          createAgentEmail({
-            envelopeFrom: sender,
-            envelopeTo: "agent@caf-gpt.com",
-            from: sender,
-            to: ["agent@caf-gpt.com"],
+          createAgentEmail(sender, {
             subject: "Thread",
-            body: "Body",
             ...fields,
           })
         );
@@ -910,18 +752,14 @@ describe("UserAgent email processing", () => {
 
     // A very long answer cannot push the inbound email out of the stored turn.
     const longSender = "thread-long@forces.gc.ca";
-    await runInDurableObject(getUserAgentStub(longSender), async (instance: UserAgent) => {
-      vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({ messageId: "out" });
+    await runAsUser(longSender, async (instance) => {
+      mockBindingSend(instance, "out");
       mockSuccessfulSchedule(instance, "schedule-1");
       mockPrimeFoo(
         vi.fn(async () => ({ shouldRespond: true, content: `<p>${"x".repeat(30_000)}</p>` }))
       );
       await instance.onEmail(
-        createAgentEmail({
-          envelopeFrom: longSender,
-          envelopeTo: "agent@caf-gpt.com",
-          from: longSender,
-          to: ["agent@caf-gpt.com"],
+        createAgentEmail(longSender, {
           subject: "Thread",
           body: "LONG-INBOUND-DETAIL",
           messageId: "<long1@forces.gc.ca>",
@@ -948,58 +786,41 @@ describe("UserAgent email processing", () => {
     expect(noIdFollowUp).toContain("NOID-FIRST");
 
     // Nothing is stored when the prune schedule cannot be ensured.
-    const unscheduled = await runInDurableObject(
-      getUserAgentStub("thread-unscheduled@forces.gc.ca"),
-      async (instance: UserAgent) => {
-        vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({ messageId: "out" });
-        mockSuccessfulSchedule(instance, "schedule-1");
-        vi.spyOn(instance, "scheduleEvery").mockRejectedValue(new Error("schedule unavailable"));
-        mockPrimeFoo(vi.fn(async () => ({ shouldRespond: true, content: "<p>Ok</p>" })));
-        await instance.onEmail(
-          createAgentEmail({
-            envelopeFrom: "thread-unscheduled@forces.gc.ca",
-            envelopeTo: "agent@caf-gpt.com",
-            from: "thread-unscheduled@forces.gc.ca",
-            to: ["agent@caf-gpt.com"],
-            subject: "Thread",
-            body: "Body",
-            messageId: "<unscheduled@forces.gc.ca>",
-          })
-        );
+    const unscheduled = await runAsUser("thread-unscheduled@forces.gc.ca", async (instance) => {
+      mockBindingSend(instance, "out");
+      mockSuccessfulSchedule(instance, "schedule-1");
+      vi.spyOn(instance, "scheduleEvery").mockRejectedValue(new Error("schedule unavailable"));
+      mockPrimeFoo(vi.fn(async () => ({ shouldRespond: true, content: "<p>Ok</p>" })));
+      await instance.onEmail(
+        createAgentEmail("thread-unscheduled@forces.gc.ca", {
+          subject: "Thread",
+          messageId: "<unscheduled@forces.gc.ca>",
+        })
+      );
 
-        return instance.sql<{
-          count: number;
-        }>`SELECT COUNT(*) AS count FROM cafgpt_thread_turns`[0].count;
-      }
-    );
+      return instance.sql<{
+        count: number;
+      }>`SELECT COUNT(*) AS count FROM cafgpt_thread_turns`[0].count;
+    });
 
     expect(unscheduled).toBe(0);
 
-    const expired = await runInDurableObject(
-      getUserAgentStub(owner),
-      async (instance: UserAgent) => {
-        vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31 * 24 * 60 * 60 * 1000);
-        await instance.runThreadHistoryPrune(undefined, { id: "missing" });
+    const expired = await runAsUser(owner, async (instance) => {
+      vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31 * 24 * 60 * 60 * 1000);
+      await instance.runThreadHistoryPrune(undefined, { id: "missing" });
 
-        return instance.sql<{ count: number }>`SELECT COUNT(*) AS count FROM cafgpt_thread_turns`[0]
-          .count;
-      }
-    );
+      return instance.sql<{ count: number }>`SELECT COUNT(*) AS count FROM cafgpt_thread_turns`[0]
+        .count;
+    });
 
     expect(expired).toBe(0);
   });
 
   it("treats blank real-coordinator output as an intentional no-response decision", async () => {
-    const stub = getUserAgentStub("blank-output@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const email = createAgentEmail({
-        envelopeFrom: "blank-output@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
-        from: "blank-output@forces.gc.ca",
+    const result = await runAsUser("blank-output@forces.gc.ca", async (instance) => {
+      const email = createAgentEmail("blank-output@forces.gc.ca", {
         to: ["agent@caf-gpt.com", "ally@forces.gc.ca"],
         cc: ["second@forces.gc.ca"],
-        subject: "Question",
         body: "Sensitive inbound body",
         messageId: "<blank-output@forces.gc.ca>",
       });
@@ -1010,7 +831,7 @@ describe("UserAgent email processing", () => {
       await instance.onEmail(email);
 
       return {
-        replies: getReplyCalls(email),
+        replies: email.reply.mock.calls,
         structuredSends: bindingSend.mock.calls.length,
       };
     });
@@ -1023,16 +844,10 @@ describe("UserAgent email processing", () => {
     "model",
     "storage",
   ])("routes real coordinator %s failures to one plain sender-only error reply", async (_label) => {
-    const stub = getUserAgentStub(`${_label}@forces.gc.ca`);
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const email = createAgentEmail({
-        envelopeFrom: `${_label}@forces.gc.ca`,
-        envelopeTo: "agent@caf-gpt.com",
-        from: `${_label}@forces.gc.ca`,
+    const result = await runAsUser(`${_label}@forces.gc.ca`, async (instance) => {
+      const email = createAgentEmail(`${_label}@forces.gc.ca`, {
         to: ["agent@caf-gpt.com", "ally@forces.gc.ca"],
         cc: ["second@forces.gc.ca"],
-        subject: "Question",
         body: "Sensitive inbound body",
         messageId: `<${_label}@forces.gc.ca>`,
       });
@@ -1053,7 +868,7 @@ describe("UserAgent email processing", () => {
 
       await instance.onEmail(email);
 
-      return { replies: getReplyCalls(email), structuredSends: bindingSend.mock.calls };
+      return { replies: email.reply.mock.calls, structuredSends: bindingSend.mock.calls };
     });
 
     expect(result.structuredSends).toHaveLength(1);
@@ -1076,16 +891,10 @@ describe("UserAgent email processing", () => {
   });
 
   it("resolves validation failures without AI work", async () => {
-    const stub = getUserAgentStub("invalid@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const result = await runAsUser("invalid@forces.gc.ca", async (instance) => {
       const processWithPrimeFoo = vi.fn<AgentCoordinator["processWithPrimeFoo"]>();
 
-      const email = createAgentEmail({
-        envelopeFrom: "invalid@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
-        from: "invalid@forces.gc.ca",
-        to: ["agent@caf-gpt.com"],
+      const email = createAgentEmail("invalid@forces.gc.ca", {
         subject: "Empty",
         body: "",
         messageId: "<invalid@forces.gc.ca>",
@@ -1098,7 +907,7 @@ describe("UserAgent email processing", () => {
 
       return {
         aiCalls: processWithPrimeFoo.mock.calls.length,
-        replies: getReplyCalls(email).length,
+        replies: email.reply.mock.calls.length,
         sends: bindingSend.mock.calls.length,
       };
     });
@@ -1111,16 +920,11 @@ describe("UserAgent email processing", () => {
     ["malformed", "not-a-message-id"],
   ])("omits %s threading values from structured error replies", async (label, messageId) => {
     const sender = `${label}@forces.gc.ca`;
-    const stub = getUserAgentStub(sender);
 
-    const sent = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const sent = await runAsUser(sender, async (instance) => {
       const bindingSend = vi.spyOn(getEmailBinding(instance), "send");
 
-      const email = createAgentEmail({
-        envelopeFrom: sender,
-        envelopeTo: "agent@caf-gpt.com",
-        from: sender,
-        to: ["agent@caf-gpt.com"],
+      const email = createAgentEmail(sender, {
         subject: "Invalid",
         body: "",
         messageId,
@@ -1143,18 +947,12 @@ describe("UserAgent email processing", () => {
     const sender = "invalid-in-reply-to@forces.gc.ca";
     const currentMessageId = "<safe-current@forces.gc.ca>";
     const invalidInReplyTo = "=?utf-8?Q?<forged@attacker.example>=00?=";
-    const stub = getUserAgentStub(sender);
 
-    const sent = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const sent = await runAsUser(sender, async (instance) => {
       const bindingSend = vi.spyOn(getEmailBinding(instance), "send");
 
-      const email = createAgentEmail({
-        envelopeFrom: sender,
-        envelopeTo: "agent@caf-gpt.com",
-        from: sender,
-        to: ["agent@caf-gpt.com"],
+      const email = createAgentEmail(sender, {
         subject: "Invalid threading",
-        body: "Body",
         messageId: currentMessageId,
         headers: { "in-reply-to": invalidInReplyTo },
       });
@@ -1175,14 +973,8 @@ describe("UserAgent email processing", () => {
   });
 
   it("handles each repeated invalid delivery independently", async () => {
-    const stub = getUserAgentStub("repeated-invalid@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const email = createAgentEmail({
-        envelopeFrom: "repeated-invalid@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
-        from: "repeated-invalid@forces.gc.ca",
-        to: ["agent@caf-gpt.com"],
+    const result = await runAsUser("repeated-invalid@forces.gc.ca", async (instance) => {
+      const email = createAgentEmail("repeated-invalid@forces.gc.ca", {
         subject: "Empty",
         body: "",
         messageId: "<repeated-invalid@forces.gc.ca>",
@@ -1199,8 +991,8 @@ describe("UserAgent email processing", () => {
         structuredSends: bindingSend.mock.calls.length,
         messageIds: bindingSend.mock.calls.map(([message]) => message.headers?.["Message-ID"]),
         aiCalls: processWithPrimeFoo.mock.calls.length,
-        replies: getReplyCalls(email).length,
-        rawReads: getRawCalls(email).length,
+        replies: email.reply.mock.calls.length,
+        rawReads: email.getRaw.mock.calls.length,
       };
     });
 
@@ -1209,14 +1001,8 @@ describe("UserAgent email processing", () => {
   });
 
   it("processes repeated deliveries twice without a deduplication ledger", async () => {
-    const stub = getUserAgentStub("duplicate@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const email = createAgentEmail({
-        envelopeFrom: "duplicate@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
-        from: "duplicate@forces.gc.ca",
-        to: ["agent@caf-gpt.com"],
+    const result = await runAsUser("duplicate@forces.gc.ca", async (instance) => {
+      const email = createAgentEmail("duplicate@forces.gc.ca", {
         subject: "Duplicate",
         body: "Same delivery",
         messageId: "<duplicate@forces.gc.ca>",
@@ -1227,9 +1013,7 @@ describe("UserAgent email processing", () => {
         content: "One response",
       }));
 
-      const bindingSend = vi
-        .spyOn(getEmailBinding(instance), "send")
-        .mockResolvedValue({ messageId: "reply" });
+      const bindingSend = mockBindingSend(instance, "reply");
 
       const schedule = mockSuccessfulSchedule(instance, "memory");
       mockPrimeFoo(processWithPrimeFoo);
@@ -1259,16 +1043,9 @@ describe("UserAgent email processing", () => {
   });
 
   it("sends one structured error for each repeated raw-read failure", async () => {
-    const stub = getUserAgentStub("parse@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const email = createAgentEmail({
-        envelopeFrom: "parse@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
-        from: "parse@forces.gc.ca",
-        to: ["agent@caf-gpt.com"],
+    const result = await runAsUser("parse@forces.gc.ca", async (instance) => {
+      const email = createAgentEmail("parse@forces.gc.ca", {
         subject: "Parse",
-        body: "Body",
         messageId: "<parse@forces.gc.ca>",
         rawFailure: new Error("raw read failed"),
       });
@@ -1278,7 +1055,7 @@ describe("UserAgent email processing", () => {
       await instance.onEmail(email);
       await instance.onEmail(email);
 
-      return { sends: bindingSend.mock.calls, rawReads: getRawCalls(email).length };
+      return { sends: bindingSend.mock.calls, rawReads: email.getRaw.mock.calls.length };
     });
 
     expect(result.sends).toHaveLength(2);
@@ -1287,16 +1064,8 @@ describe("UserAgent email processing", () => {
   });
 
   it("does not send a fallback or schedule memory after sendEmail fails", async () => {
-    const stub = getUserAgentStub("send-failure@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const email = createAgentEmail({
-        envelopeFrom: "send-failure@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
-        from: "send-failure@forces.gc.ca",
-        to: ["agent@caf-gpt.com"],
-        subject: "Question",
-        body: "Body",
+    const result = await runAsUser("send-failure@forces.gc.ca", async (instance) => {
+      const email = createAgentEmail("send-failure@forces.gc.ca", {
         messageId: "<send-failure@forces.gc.ca>",
       });
 
@@ -1310,7 +1079,7 @@ describe("UserAgent email processing", () => {
 
       return {
         schedules: schedule.mock.calls.length,
-        replies: getReplyCalls(email).length,
+        replies: email.reply.mock.calls.length,
       };
     });
 
@@ -1318,16 +1087,8 @@ describe("UserAgent email processing", () => {
   });
 
   it("swallows error-reply failures", async () => {
-    const stub = getUserAgentStub("reply-failure@forces.gc.ca");
-
-    await runInDurableObject(stub, async (instance: UserAgent) => {
-      const email = createAgentEmail({
-        envelopeFrom: "reply-failure@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
-        from: "reply-failure@forces.gc.ca",
-        to: ["agent@caf-gpt.com"],
-        subject: "Question",
-        body: "Body",
+    await runAsUser("reply-failure@forces.gc.ca", async (instance) => {
+      const email = createAgentEmail("reply-failure@forces.gc.ca", {
         messageId: "<reply-failure@forces.gc.ca>",
       });
 
@@ -1343,23 +1104,17 @@ describe("UserAgent email processing", () => {
 
       await expect(instance.onEmail(email)).resolves.toBeUndefined();
       expect(bindingSend).toHaveBeenCalledOnce();
-      expect(getReplyCalls(email)).toHaveLength(0);
+      expect(email.reply.mock.calls).toHaveLength(0);
     });
   });
 
   it("does not process self-loop emails", async () => {
-    const stub = getUserAgentStub("agent@caf-gpt.com");
-
-    const aiCalls = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const aiCalls = await runAsUser("agent@caf-gpt.com", async (instance) => {
       const processWithPrimeFoo = vi.fn<AgentCoordinator["processWithPrimeFoo"]>();
       mockPrimeFoo(processWithPrimeFoo);
 
       await instance.onEmail(
-        createAgentEmail({
-          envelopeFrom: "agent@caf-gpt.com",
-          envelopeTo: "agent@caf-gpt.com",
-          from: "agent@caf-gpt.com",
-          to: ["agent@caf-gpt.com"],
+        createAgentEmail("agent@caf-gpt.com", {
           subject: "Loop",
           body: "Loop body",
           messageId: "<loop@caf-gpt.com>",
@@ -1373,16 +1128,10 @@ describe("UserAgent email processing", () => {
   });
 
   it("suppresses auto-response messages without AI work or a reply", async () => {
-    const stub = getUserAgentStub("auto-response@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const result = await runAsUser("auto-response@forces.gc.ca", async (instance) => {
       const processWithPrimeFoo = vi.fn<AgentCoordinator["processWithPrimeFoo"]>();
 
-      const email = createAgentEmail({
-        envelopeFrom: "auto-response@forces.gc.ca",
-        envelopeTo: "agent@caf-gpt.com",
-        from: "auto-response@forces.gc.ca",
-        to: ["agent@caf-gpt.com"],
+      const email = createAgentEmail("auto-response@forces.gc.ca", {
         subject: "Automatic reply",
         body: "Away",
         messageId: "<auto-response@forces.gc.ca>",
@@ -1395,7 +1144,7 @@ describe("UserAgent email processing", () => {
 
       return {
         aiCalls: processWithPrimeFoo.mock.calls.length,
-        replies: getReplyCalls(email).length,
+        replies: email.reply.mock.calls.length,
       };
     });
 
@@ -1406,9 +1155,7 @@ describe("UserAgent email processing", () => {
     "update_memory",
     "leave_memory_unchanged",
   ] as const)("persists the scheduled LLM's %s decision and prunes expired versions", async (toolName) => {
-    const stub = getUserAgentStub("memory@forces.gc.ca");
-
-    const result = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const result = await runAsUser("memory@forces.gc.ca", async (instance) => {
       const run = vi.spyOn(env.AI, "run").mockResolvedValue({
         choices: [
           {
@@ -1481,18 +1228,14 @@ describe("UserAgent email processing", () => {
   });
 
   it("does not persist oversize memory updates", async () => {
-    const stub = getUserAgentStub("memory-oversize@forces.gc.ca");
     vi.spyOn(MemoryFooAgent.prototype, "updateMemory").mockResolvedValue({
       updated: true,
       content: "x".repeat(8001),
     });
 
-    const state = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const state = await runAsUser("memory-oversize@forces.gc.ca", async (instance) => {
       instance.setState({ memory: "Keep me", versions: [] });
-      await instance.runMemoryUpdate({
-        emailContext: "Subject: Test\n\nUser details",
-        agentReply: "Agent reply",
-      });
+      await instance.runMemoryUpdate(memoryTask);
 
       return instance.state;
     });
@@ -1502,17 +1245,13 @@ describe("UserAgent email processing", () => {
   });
 
   it("does not snapshot empty previous memory", async () => {
-    const stub = getUserAgentStub("memory-empty@forces.gc.ca");
     vi.spyOn(MemoryFooAgent.prototype, "updateMemory").mockResolvedValue({
       updated: true,
       content: "First memory",
     });
 
-    const state = await runInDurableObject(stub, async (instance: UserAgent) => {
-      await instance.runMemoryUpdate({
-        emailContext: "Subject: Test\n\nUser details",
-        agentReply: "Agent reply",
-      });
+    const state = await runAsUser("memory-empty@forces.gc.ca", async (instance) => {
+      await instance.runMemoryUpdate(memoryTask);
 
       return instance.state;
     });
@@ -1522,19 +1261,15 @@ describe("UserAgent email processing", () => {
   });
 
   it("keeps the last 10 memory snapshots", async () => {
-    const stub = getUserAgentStub("memory-versions@forces.gc.ca");
     const updateMemory = vi.spyOn(MemoryFooAgent.prototype, "updateMemory");
 
-    const state = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const state = await runAsUser("memory-versions@forces.gc.ca", async (instance) => {
       for (let i = 1; i <= 11; i++) {
         updateMemory.mockResolvedValueOnce({
           updated: true,
           content: `memory-${i}`,
         });
-        await instance.runMemoryUpdate({
-          emailContext: "Subject: Test\n\nUser details",
-          agentReply: "Agent reply",
-        });
+        await instance.runMemoryUpdate(memoryTask);
       }
 
       return instance.state;
@@ -1556,65 +1291,17 @@ describe("UserAgent email processing", () => {
   });
 
   it("rethrows memory update failures so scheduled retries can run", async () => {
-    const stub = getUserAgentStub("memory-failure@forces.gc.ca");
     vi.spyOn(MemoryFooAgent.prototype, "updateMemory").mockRejectedValue(
       new Error("transient model failure")
     );
 
-    await runInDurableObject(stub, async (instance: UserAgent) => {
-      await expect(
-        instance.runMemoryUpdate({
-          emailContext: "Subject: Test\n\nUser details",
-          agentReply: "Agent reply",
-        })
-      ).rejects.toThrow("Scheduled memory update failed");
+    await runAsUser("memory-failure@forces.gc.ca", async (instance) => {
+      await expect(instance.runMemoryUpdate(memoryTask)).rejects.toThrow(
+        "Scheduled memory update failed"
+      );
     });
   });
 });
-
-/** Gets a per-sender UserAgent Durable Object stub. */
-function getUserAgentStub(senderEmail: string): DurableObjectStub<UserAgent> {
-  return env.UserAgent.get(env.UserAgent.idFromName(getUserAgentId(senderEmail)));
-}
-
-/** Gets the structured Email Service binding held by a UserAgent instance. */
-function getEmailBinding(instance: UserAgent): Env["EMAIL"] {
-  // SAFETY: The Agents SDK initializes every UserAgent with its configured Env binding object.
-  const runtimeAccess = instance as UserAgent & { env: Env };
-
-  return runtimeAccess.env.EMAIL;
-}
-
-type StructuredEmailMessage = Parameters<Env["EMAIL"]["send"]>[0];
-
-type UserAgentSchedule = Awaited<ReturnType<UserAgent["schedule"]>>;
-
-type MockAgentEmail = Omit<AgentEmail, "getRaw" | "setReject" | "forward" | "reply"> & {
-  getRaw: Mock<AgentEmail["getRaw"]>;
-  setReject: Mock<AgentEmail["setReject"]>;
-  forward: Mock<AgentEmail["forward"]>;
-  reply: Mock<AgentEmail["reply"]>;
-};
-
-interface AgentEmailOptions {
-  envelopeFrom: string;
-  envelopeTo: string;
-  from: string;
-  replyTo?: string[];
-  to: string[];
-  cc?: string[];
-  bcc?: string[];
-  subject: string;
-  body: string;
-  /** Date header; defaults to a fixed date, null omits it. */
-  date?: string | null;
-  html?: string;
-  messageId?: string;
-  headers?: Record<string, string>;
-  rawOverride?: string;
-  rawFailure?: Error;
-  replyFailure?: Error;
-}
 
 interface PrimeCoordinatorCallOptions {
   tools?: {
@@ -1624,139 +1311,17 @@ interface PrimeCoordinatorCallOptions {
   };
 }
 
-/** Replaces Prime Foo processing through the coordinator's public method contract. */
-function mockPrimeFoo(implementation: AgentCoordinator["processWithPrimeFoo"]) {
-  return vi
-    .spyOn(AgentCoordinator.prototype, "processWithPrimeFoo")
-    .mockImplementation(implementation);
-}
+/** Delivers one inbound message using the normal reply mocks. */
+function deliverReply(
+  sender: string,
+  fields: Partial<AgentEmailOptions>,
+  content?: string,
+  id?: string
+) {
+  return runAsUser(sender, async (instance) => {
+    const send = mockSuccessfulReply(instance, content, id);
+    await instance.onEmail(createAgentEmail(sender, fields));
 
-/** Creates a faithful delayed schedule result for the Agents SDK schedule contract. */
-function createMockSchedule(id: string): UserAgentSchedule {
-  return {
-    id,
-    callback: "runMemoryUpdate",
-    payload: "",
-    type: "delayed",
-    time: 1,
-    delayInSeconds: 1,
-  };
-}
-
-/** Replaces durable scheduling with a successful delayed schedule fixture. */
-function mockSuccessfulSchedule(instance: UserAgent, id: string) {
-  const schedule = vi.spyOn(instance, "schedule");
-  // SAFETY: Vitest erases the generic schedule result to never; this fixture implements the
-  // complete delayed Schedule shape returned by the Agents SDK.
-  schedule.mockResolvedValue(createMockSchedule(id) as never);
-
-  return schedule;
-}
-
-/** Builds a mock AgentEmail with configurable RFC and envelope recipients. */
-function createAgentEmail(options: AgentEmailOptions): MockAgentEmail {
-  const raw = options.rawOverride ?? buildRawEmail(options);
-
-  const headers = new Headers({
-    from: options.from,
-    to: options.to.join(", "),
-    subject: options.subject,
+    return send.mock.calls[0][0];
   });
-
-  if (options.replyTo?.length) headers.set("reply-to", options.replyTo.join(", "));
-
-  if (options.cc?.length) headers.set("cc", options.cc.join(", "));
-
-  if (options.bcc?.length) headers.set("bcc", options.bcc.join(", "));
-
-  if (options.messageId) headers.set("message-id", options.messageId);
-
-  for (const [name, value] of Object.entries(options.headers ?? {})) headers.set(name, value);
-
-  const getRaw = options.rawFailure
-    ? vi.fn<AgentEmail["getRaw"]>(async () => {
-        throw options.rawFailure;
-      })
-    : vi.fn<AgentEmail["getRaw"]>(async () => new TextEncoder().encode(raw));
-
-  const reply = options.replyFailure
-    ? vi.fn<AgentEmail["reply"]>(async () => {
-        throw options.replyFailure;
-      })
-    : vi.fn<AgentEmail["reply"]>(async () => ({ messageId: "mock-reply" }));
-
-  return {
-    from: options.envelopeFrom,
-    to: options.envelopeTo,
-    headers,
-    rawSize: raw.length,
-    getRaw,
-    setReject: vi.fn<AgentEmail["setReject"]>(),
-    forward: vi.fn<AgentEmail["forward"]>(),
-    reply,
-  };
-}
-
-/** Returns the typed inbound reply calls for a mock AgentEmail. */
-function getReplyCalls(email: MockAgentEmail): Array<[Parameters<AgentEmail["reply"]>[0]]> {
-  return email.reply.mock.calls;
-}
-
-/** Returns the recorded raw-read calls for a mock AgentEmail. */
-function getRawCalls(email: MockAgentEmail): Array<Parameters<AgentEmail["getRaw"]>> {
-  return email.getRaw.mock.calls;
-}
-
-/** Builds a mock top-level Email Worker message. */
-function createRoutingMessage(options: {
-  from: string;
-  to: string;
-  headers?: Record<string, string>;
-}) {
-  return {
-    from: options.from,
-    to: options.to,
-    headers: new Headers(options.headers),
-    raw: new ReadableStream<Uint8Array>(),
-    rawSize: 0,
-    setReject: vi.fn<ForwardableEmailMessage["setReject"]>(),
-    forward: vi.fn<ForwardableEmailMessage["forward"]>(),
-    reply: vi.fn<ForwardableEmailMessage["reply"]>(),
-  } satisfies ForwardableEmailMessage;
-}
-
-/** Builds raw MIME fixtures; Bcc is present only to prove it is never propagated. */
-function buildRawEmail(options: AgentEmailOptions): string {
-  const headers = [
-    `From: ${options.from}`,
-    ...(options.replyTo?.length ? [`Reply-To: ${options.replyTo.join(", ")}`] : []),
-    `To: ${options.to.join(", ")}`,
-    ...(options.cc?.length ? [`Cc: ${options.cc.join(", ")}`] : []),
-    ...(options.bcc?.length ? [`Bcc: ${options.bcc.join(", ")}`] : []),
-    `Subject: ${options.subject}`,
-    ...(options.messageId ? [`Message-ID: ${options.messageId}`] : []),
-    ...(options.date === null
-      ? []
-      : [`Date: ${options.date ?? "Wed, 28 Oct 2026 17:29:00 +0000"}`]),
-    ...Object.entries(options.headers ?? {}).map(([name, value]) => `${name}: ${value}`),
-  ];
-
-  if (options.html) {
-    return [
-      ...headers,
-      'Content-Type: multipart/alternative; boundary="caf-gpt-test"',
-      "",
-      "--caf-gpt-test",
-      "Content-Type: text/plain; charset=utf-8",
-      "",
-      options.body,
-      "--caf-gpt-test",
-      "Content-Type: text/html; charset=utf-8",
-      "",
-      options.html,
-      "--caf-gpt-test--",
-    ].join("\r\n");
-  }
-
-  return `${[...headers, "Content-Type: text/plain; charset=utf-8"].join("\r\n")}\r\n\r\n${options.body}`;
 }

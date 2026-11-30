@@ -1,8 +1,7 @@
 /**
  * src/agents/utils/ThreadHistory.ts
  *
- * Per-user thread history kept in the UserAgent Durable Object's SQLite so Prime Foo keeps
- * prior-turn context after replies stopped quoting history into the email body
+ * UserAgent SQLite thread history supplies prior turns to Prime Foo.
  *
  * Top-level declarations:
  * - THREAD_HISTORY_MAX_CHARS: Cap on prior-turn text appended to the model context
@@ -12,6 +11,8 @@
  * - THREAD_HISTORY_PRUNE_INTERVAL_SECONDS: Interval of the scheduled prune while history exists
  * - ThreadSql: Injectable tagged-template SQL surface (Agent.sql)
  * - ThreadLookup: Matched thread id plus the history text to append
+ * - toMessageId: Normalize a structured outbound Message-ID
+ * - ensureThreadTables: Create the thread storage tables
  * - getThreadMessageIds: Valid Message-IDs that link an inbound email to an earlier turn
  * - loadThreadHistory: Finds the stored thread for an inbound email and returns its history
  * - recordThreadTurn: Stores the replied-to inbound email as the newest turn of its thread
@@ -57,7 +58,7 @@ interface TurnRow {
 }
 
 /** Normalizes an Email Service message id to an angle-bracketed Message-ID, if valid. */
-function toMessageId(value: string | undefined): string | undefined {
+export function toMessageId(value: string | undefined): string | undefined {
   if (!value) return undefined;
   const messageId = value.startsWith("<") ? value : `<${value}>`;
 
@@ -94,14 +95,7 @@ export function getThreadMessageIds(parsedEmail: ParsedEmailData): string[] {
     .slice(0, THREAD_HISTORY_MAX_LINKED_IDS);
 }
 
-/**
- * Finds the stored thread an inbound email continues and returns its prior turns (newest first,
- * the order nested quoting used), capped at THREAD_HISTORY_MAX_CHARS. Expired rows are pruned
- * first so they never reach the model.
- * @param sql - Agent SQL surface
- * @param parsedEmail - Parsed inbound email
- * @param now - Current epoch milliseconds
- */
+/** Find the linked thread and load newest-first turns, after pruning and within the text cap. */
 export function loadThreadHistory(
   sql: ThreadSql,
   parsedEmail: ParsedEmailData,
@@ -135,19 +129,7 @@ export function loadThreadHistory(
   return { threadId, history };
 }
 
-/**
- * Stores the answered turn's history block (our reply, then the inbound email) as the newest turn of its thread and maps
- * its Message-ID (and the ids it referenced) to the thread so the user's next reply finds it.
- * Each block is capped at THREAD_HISTORY_MAX_CHARS and each thread at THREAD_HISTORY_MAX_TURNS;
- * turns and mappings older than THREAD_HISTORY_RETENTION_MS are pruned.
- * @param sql - Agent SQL surface
- * @param parsedEmail - Parsed inbound email that was answered
- * @param block - Plain-text history block for this turn (our reply, then the inbound email)
- * @param existingThreadId - Thread id returned by loadThreadHistory, when one matched
- * @param outboundMessageId - Message-ID Email Service assigned our reply, so a reply that carries
- *   only In-Reply-To (no References) still matches
- * @param now - Current epoch milliseconds
- */
+/** Store a capped turn and map its inbound, outbound and linked IDs; prune older turns. */
 export function recordThreadTurn(
   sql: ThreadSql,
   parsedEmail: ParsedEmailData,
@@ -184,12 +166,7 @@ export function recordThreadTurn(
   pruneThreadHistory(sql, now);
 }
 
-/**
- * Deletes turns and message mappings older than THREAD_HISTORY_RETENTION_MS.
- * @param sql - Agent SQL surface
- * @param now - Current epoch milliseconds
- * @returns Number of turns still stored
- */
+/** Delete expired turns and mappings, returning the remaining turn count. */
 export function pruneThreadHistory(sql: ThreadSql, now: number): number {
   ensureThreadTables(sql);
   const cutoff = now - THREAD_HISTORY_RETENTION_MS;

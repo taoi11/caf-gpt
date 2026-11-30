@@ -8,8 +8,13 @@
  */
 
 import type { AppConfig } from "../../config";
-import { ToolReadingAgent, type ToolReadingAgentDependencies } from "../utils/ToolReadingAgent";
+import {
+  POLICY_READ_LIMITS,
+  ToolReadingAgent,
+  type ToolReadingAgentDependencies,
+} from "../utils/ToolReadingAgent";
 
+/** Configures bounded reads over the QR&O index. */
 export class QroFooAgent extends ToolReadingAgent {
   constructor(env: Env, config: AppConfig, dependencies: ToolReadingAgentDependencies = {}) {
     super(
@@ -21,11 +26,7 @@ export class QroFooAgent extends ToolReadingAgent {
         modelKey: "qroFoo",
         promptName: "qro_foo_tool_reader",
         indexVariableName: "qro_index",
-        readLimits: {
-          totalCalls: 5,
-          successfulReads: 3,
-          badCalls: 2,
-        },
+        readLimits: { ...POLICY_READ_LIMITS },
         formatDocumentTag: (id, content) => {
           const chapterName = id.split("/").pop()?.replace(".md", "") ?? id;
           // Sanitize chapter name for XML tag: replace non-alphanumeric chars (except hyphens) with underscores

@@ -17,44 +17,15 @@ import { detectAutoReply } from "../../src/email/utils/EmailLoopGuard";
 import { createMockParsedEmail } from "../mocks";
 
 describe("EmailLoopGuard", () => {
-  it("should ignore emails with Auto-Submitted header", () => {
-    const email = createMockParsedEmail({
-      headers: { "Auto-Submitted": "auto-replied" },
-    });
-
-    const result = detectAutoReply(email);
+  it.each([
+    ["Auto-Submitted", "auto-replied", /Auto-Submitted/i],
+    ["Precedence", "bulk", /Precedence/i],
+    ["Content-Type", "multipart/report; report-type=delivery-status", /Content-Type/i],
+    ["X-AutoReply", "yes", /Auto-reply headers/i],
+  ])("ignores mail with %s: %s", (name, value, reason) => {
+    const result = detectAutoReply(createMockParsedEmail({ headers: { [name]: value } }));
     expect(result.ignore).toBe(true);
-    expect(result.reasons.join(" ")).toMatch(/Auto-Submitted/i);
-  });
-
-  it("should ignore emails with Precedence bulk", () => {
-    const email = createMockParsedEmail({
-      headers: { Precedence: "bulk" },
-    });
-
-    const result = detectAutoReply(email);
-    expect(result.ignore).toBe(true);
-    expect(result.reasons.join(" ")).toMatch(/Precedence/i);
-  });
-
-  it("should ignore emails with delivery status content-type", () => {
-    const email = createMockParsedEmail({
-      headers: { "Content-Type": "multipart/report; report-type=delivery-status" },
-    });
-
-    const result = detectAutoReply(email);
-    expect(result.ignore).toBe(true);
-    expect(result.reasons.join(" ")).toMatch(/Content-Type/i);
-  });
-
-  it("should ignore emails with auto-reply headers", () => {
-    const email = createMockParsedEmail({
-      headers: { "X-AutoReply": "yes" },
-    });
-
-    const result = detectAutoReply(email);
-    expect(result.ignore).toBe(true);
-    expect(result.reasons.join(" ")).toMatch(/Auto-reply headers/i);
+    expect(result.reasons.join(" ")).toMatch(reason);
   });
 
   it("should not ignore subject-only auto-reply patterns", () => {
@@ -101,6 +72,17 @@ describe("EmailLoopGuard", () => {
     expect(result.matchedHeaders).toEqual(["auto-submitted", "x-auto-response-suppress"]);
     const logSafe = JSON.stringify({ c: result.categories, h: result.matchedHeaders });
     expect(logSafe).not.toMatch(/secret|noreply@|forces\.gc\.ca/);
+  });
+
+  it("merges duplicate header names without losing the first case-insensitive value", () => {
+    const result = detectAutoReply(
+      createMockParsedEmail({
+        headers: { Precedence: "bulk", precedence: "normal" },
+      })
+    );
+
+    expect(result.reasons).toEqual(["Precedence: bulk, normal"]);
+    expect(result.categories).toEqual(["precedence"]);
   });
 
   it("returns empty categories when not ignored", () => {

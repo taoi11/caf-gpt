@@ -17,6 +17,7 @@ import { createMockEnv } from "../mocks";
 import { BaseAgent, createModel, createProviderOptions } from "../../src/agents/utils/BaseAgent";
 import { PromptManager } from "../../src/agents/utils/PromptManager";
 import { createConfig } from "../../src/config";
+import { AgentValidationError } from "../../src/errors";
 import { Logger } from "../../src/Logger";
 
 const mockCreateGatewayFetch = vi.fn<typeof createRealGatewayFetch>();
@@ -151,5 +152,38 @@ describe("BaseAgent OpenAI Responses routing", () => {
     }
 
     expect(JSON.stringify(calls)).not.toContain(modelIdentifier);
+  });
+  it("keeps empty SDK output a validation error", async () => {
+    vi.spyOn(PromptManager.prototype, "renderPrompt").mockResolvedValue({
+      system: "system",
+      user: "q",
+    });
+    mockGenerateText.mockResolvedValueOnce({ text: "  " });
+    const env = createMockEnv();
+
+    const agent = new TestBaseAgent(env, createConfig(env), {
+      createModel: () => testModel,
+      generateText: mockGenerateText,
+    });
+
+    await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentValidationError);
+    expect(mockGenerateText.mock.lastCall?.[0]).not.toHaveProperty("providerOptions");
+  });
+
+  it("fails without generation when the prompt asset cannot be loaded", async () => {
+    const env = createMockEnv();
+    const assetFailure = new Error("Private upstream error");
+    vi.spyOn(env.ASSETS, "fetch").mockRejectedValueOnce(assetFailure);
+    const warn = vi.spyOn(Logger.getInstance(), "warn");
+    const agent = new TestBaseAgent(env, createConfig(env), { generateText: mockGenerateText });
+
+    await expect(agent.callText("gpt-5.4")).rejects.toThrow(
+      "Prompt 'test_prompt' not found in static assets"
+    );
+    expect(mockGenerateText).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith("Failed to load prompt from static assets", {
+      promptName: "test_prompt",
+      errorName: "Error",
+    });
   });
 });

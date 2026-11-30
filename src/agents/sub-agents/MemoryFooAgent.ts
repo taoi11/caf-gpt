@@ -27,12 +27,7 @@ export interface MemoryUpdateResult {
 
 /** Updates user memory based on email exchanges. */
 export class MemoryFooAgent extends BaseAgent {
-  /**
-   * Processes email exchange and returns updated memory or unchanged signal.
-   * @param currentMemory - Existing user memory narrative
-   * @param emailContext - Inbound email context
-   * @param agentReply - Outbound agent reply that was sent
-   */
+  /** Analyzes the sent reply and inbound email against the current memory narrative. */
   async updateMemory(
     currentMemory: string,
     emailContext: string,
@@ -133,11 +128,8 @@ ${agentReply}
           }),
         },
         toolChoice: "required" as const,
+        ...(memoryProviderOptions && { providerOptions: memoryProviderOptions }),
       };
-
-      if (memoryProviderOptions) {
-        Object.assign(generationOptions, { providerOptions: memoryProviderOptions });
-      }
 
       const result = await this.dependencies.generateText(generationOptions);
 

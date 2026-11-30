@@ -15,51 +15,25 @@ import { MockFetcher, MockR2Bucket } from "../mocks/cloudflare";
 
 import { LeaveFooAgent } from "../../src/agents/sub-agents/LeaveFooAgent";
 import { createConfig } from "../../src/config";
-import type { ResearchRequest } from "../../src/types";
 
 const mockGenerateText = vi.fn();
 
-function setMockLLMResponse(response: string) {
-  mockGenerateText.mockResolvedValueOnce({ text: response });
-}
-
-function setMockLLMError(message: string) {
-  mockGenerateText.mockRejectedValueOnce(new Error(message));
-}
-
-function captureMockMessages() {
-  mockGenerateText.mockResolvedValueOnce({ text: "Policy answer" });
-
-  return () => {
-    const calls = mockGenerateText.mock.calls;
-
-    if (calls.length === 0) return null;
-    const lastCall = calls[calls.length - 1][0];
-
-    if (lastCall?.system) {
-      return [{ content: lastCall.system }];
-    }
-
-    return null;
-  };
-}
-
 describe("LeaveFooAgent", () => {
   let agent: LeaveFooAgent;
-  let mockEnv: ReturnType<typeof createMockEnv>;
   let mockBucket: MockR2Bucket;
-  let mockAssets: MockFetcher;
 
   beforeEach(() => {
     mockGenerateText.mockReset();
     mockGenerateText.mockResolvedValue({ text: "Default response" });
 
     mockBucket = new MockR2Bucket();
-    mockAssets = new MockFetcher();
-    mockEnv = Object.assign(createMockEnv(), {
+    const mockAssets = new MockFetcher();
+
+    const mockEnv = Object.assign(createMockEnv(), {
       R2_BUCKET: mockBucket,
       ASSETS: mockAssets,
     });
+
     const config = createConfig(mockEnv);
 
     mockAssets.setPrompt(
@@ -94,126 +68,63 @@ Members are entitled to:
     agent = new LeaveFooAgent(mockEnv, config, { generateText: mockGenerateText });
   });
 
-  describe("research", () => {
-    it("should answer leave policy question successfully", async () => {
-      const mockResponse =
-        "According to the Leave Policy 2025, members are entitled to 20 days of annual leave per year.";
+  it.each([
+    [
+      "How many days of annual leave am I entitled to?",
+      "According to the Leave Policy 2025, members are entitled to 20 days of annual leave per year.",
+      "20 days of annual leave",
+    ],
+    [
+      "How much sick leave can I take without a certificate?",
+      "You can take up to 3 days of sick leave without a medical certificate.",
+      "3 days",
+    ],
+    [
+      "Can I carry forward unused leave?",
+      "You can carry forward up to 5 days of annual leave to the next year.",
+      "5 days",
+    ],
+  ])("answers %s", async (question, text, snippet) => {
+    mockGenerateText.mockResolvedValueOnce({ text });
 
-      setMockLLMResponse(mockResponse);
+    expect(await agent.research({ question })).toContain(snippet);
+    expect(mockGenerateText).toHaveBeenCalledTimes(1);
+  });
 
-      const request: ResearchRequest = {
-        question: "How many days of annual leave am I entitled to?",
-      };
+  it("includes the policy document in the model call", async () => {
+    await agent.research({ question: "What is the medical leave policy?" });
 
-      const result = await agent.research(request);
+    const system = mockGenerateText.mock.lastCall?.[0]?.system;
+    expect(system).toContain("Leave Policy 2025");
+    expect(system).toContain("Medical Leave");
+  });
 
-      expect(result).toContain("20 days of annual leave");
-      expect(mockGenerateText).toHaveBeenCalledTimes(1);
-    });
+  it.each(["", "   \n\t  "])("rejects a blank question (%j)", async (question) => {
+    await expect(agent.research({ question })).rejects.toThrow("Empty research question");
+    expect(mockGenerateText).not.toHaveBeenCalled();
+  });
 
-    it("should include policy document in LLM call", async () => {
-      const getCapturedMessages = captureMockMessages();
+  it("fails without calling the model when the leave policy is missing", async () => {
+    mockBucket.clear();
 
-      const request: ResearchRequest = {
-        question: "What is the medical leave policy?",
-      };
+    await expect(agent.research({ question: "How much leave do I get?" })).rejects.toThrow(
+      "Document not found"
+    );
+    expect(mockGenerateText).not.toHaveBeenCalled();
+  });
 
-      await agent.research(request);
+  it.each([
+    ["API connection failed", "AI SDK call failed"],
+    ["Request timeout", "timed out"],
+  ])("classifies %s", async (message, expected) => {
+    mockGenerateText.mockRejectedValueOnce(new Error(message));
 
-      const capturedMessages = getCapturedMessages();
-      expect(capturedMessages).not.toBeNull();
-      expect(capturedMessages?.[0]?.content).toContain("Leave Policy 2025");
-      expect(capturedMessages?.[0]?.content).toContain("Medical Leave");
-    });
+    await expect(agent.research({ question: "Test question" })).rejects.toThrow(expected);
+  });
 
-    it("should reject empty research question", async () => {
-      const request: ResearchRequest = {
-        question: "",
-      };
+  it("accepts long questions", async () => {
+    mockGenerateText.mockResolvedValueOnce({ text: "Answer" });
 
-      await expect(agent.research(request)).rejects.toThrow("Empty research question");
-      expect(mockGenerateText).not.toHaveBeenCalled();
-    });
-
-    it("should reject whitespace-only question", async () => {
-      const request: ResearchRequest = {
-        question: "   \n\t  ",
-      };
-
-      await expect(agent.research(request)).rejects.toThrow("Empty research question");
-      expect(mockGenerateText).not.toHaveBeenCalled();
-    });
-
-    it("should handle missing leave policy document", async () => {
-      mockBucket.clear();
-
-      const request: ResearchRequest = {
-        question: "How much leave do I get?",
-      };
-
-      await expect(agent.research(request)).rejects.toThrow("Document not found");
-      expect(mockGenerateText).not.toHaveBeenCalled();
-    });
-
-    it("should handle LLM API errors", async () => {
-      setMockLLMError("API connection failed");
-
-      const request: ResearchRequest = {
-        question: "Test question",
-      };
-
-      await expect(agent.research(request)).rejects.toThrow("AI SDK call failed");
-    });
-
-    it("should handle timeout errors", async () => {
-      setMockLLMError("Request timeout");
-
-      const request: ResearchRequest = {
-        question: "Test question",
-      };
-
-      await expect(agent.research(request)).rejects.toThrow("timed out");
-    });
-
-    it("should truncate long questions in logs", async () => {
-      const longQuestion = "a".repeat(200);
-      setMockLLMResponse("Answer");
-
-      const request: ResearchRequest = {
-        question: longQuestion,
-      };
-
-      const result = await agent.research(request);
-
-      expect(result).toBeDefined();
-    });
-
-    it("should answer medical leave questions", async () => {
-      mockGenerateText.mockReset();
-      const mockResponse = "You can take up to 3 days of sick leave without a medical certificate.";
-      setMockLLMResponse(mockResponse);
-
-      const request: ResearchRequest = {
-        question: "How much sick leave can I take without a certificate?",
-      };
-
-      const result = await agent.research(request);
-
-      expect(result).toContain("3 days");
-    });
-
-    it("should answer carry-forward questions", async () => {
-      mockGenerateText.mockReset();
-      const mockResponse = "You can carry forward up to 5 days of annual leave to the next year.";
-      setMockLLMResponse(mockResponse);
-
-      const request: ResearchRequest = {
-        question: "Can I carry forward unused leave?",
-      };
-
-      const result = await agent.research(request);
-
-      expect(result).toContain("5 days");
-    });
+    expect(await agent.research({ question: "a".repeat(200) })).toBeDefined();
   });
 });

@@ -1,20 +1,9 @@
 /**
- * src/index.ts
- *
- * Entry point for Cloudflare Worker with HTTP and Agent-routed Email Worker handlers
- *
- * Top-level functions:
- * - UserAgent: Durable Object-backed per-user email agent
- * - EmailBoundaryMetadata: Safe sender/recipient domain and emailRef metadata for boundary logs
- * - EmailRoutingFailureMetadata: Parsed error metadata for top-level routing failures
- * - createUserAgentResolver: Creates the sender-keyed Agents SDK email resolver
- * - isAuthorizedSender: Checks configured sender allow list
- * - isMonitoredRecipient: Checks monitored recipient addresses
- * - rejectEmailSafely: Attempts an SMTP rejection without allowing it to escape
- * - withEmailRefHeader: Wraps the inbound message so the UserAgent receives the emailRef header
- * - fetch: HTTP handler for health checks and static assets
- * - email: Email Worker handler for inbound email processing
- * - default: Default export for Cloudflare Worker
+ * src/index.ts — HTTP and email entry points for the Cloudflare Worker.
+ * - createUserAgentResolver: Authorizes and routes by SMTP envelope sender.
+ * - rejectEmailSafely / withEmailRefHeader: SMTP rejection and trusted log correlation.
+ * - fetch / email: HTTP asset and inbound email handlers.
+ * - UserAgent: Per-sender Durable Object export.
  */
 
 import { routeAgentEmail } from "agents";
@@ -40,13 +29,6 @@ interface EmailBoundaryMetadata {
   receivingDomain: string;
 }
 
-/** Parsed error metadata for a top-level inbound email routing failure. */
-interface EmailRoutingFailureMetadata extends EmailBoundaryMetadata {
-  errorName: string;
-  errorCode?: string;
-  routedToAgent: boolean;
-}
-
 /** Creates the Agents SDK email resolver for authorized sender-keyed routing. */
 export function createUserAgentResolver(env: Env, config = createConfig(env)): EmailResolver<Env> {
   const logger = Logger.getInstance();
@@ -61,13 +43,17 @@ export function createUserAgentResolver(env: Env, config = createConfig(env)): E
       receivingDomain: getLogSafeDomain(recipientEmail),
     };
 
-    if (!isAuthorizedSender(senderEmail, config)) {
+    if (!isAuthorizedEmailAddress(senderEmail, config.authorization)) {
       logger.info("Email ignored - sender not authorized", metadata);
 
       return null;
     }
 
-    if (!isMonitoredRecipient(recipientEmail, config)) {
+    if (
+      !config.email.monitoredAddresses.some(
+        (address) => recipientEmail === normalizeEmailAddress(address)
+      )
+    ) {
       logger.info("Email ignored - recipient not monitored", metadata);
 
       return null;
@@ -84,21 +70,6 @@ export function createUserAgentResolver(env: Env, config = createConfig(env)): E
       agentId: getUserAgentId(senderEmail),
     };
   };
-}
-
-/** Checks configured sender allow list. */
-function isAuthorizedSender(senderEmail: string, config: ReturnType<typeof createConfig>): boolean {
-  return isAuthorizedEmailAddress(senderEmail, config.authorization);
-}
-
-/** Checks monitored recipient addresses. */
-function isMonitoredRecipient(
-  recipientEmail: string,
-  config: ReturnType<typeof createConfig>
-): boolean {
-  return config.email.monitoredAddresses.some(
-    (address) => recipientEmail === normalizeEmailAddress(address)
-  );
 }
 
 /** Attempts an SMTP rejection without allowing platform errors to escape. */
@@ -147,15 +118,10 @@ async function fetch(request: Request, env: Env): Promise<Response> {
       ...getSafeErrorMetadata(error),
     });
 
-    response = new Response(
-      JSON.stringify({
-        error: "Internal server error",
-      }),
-      {
-        status: 500,
-        headers: { "Content-Type": "application/json" },
-      }
-    );
+    response = new Response(JSON.stringify({ error: "Internal server error" }), {
+      status: 500,
+      headers: { "Content-Type": "application/json" },
+    });
     outcome = "error";
   }
 
@@ -247,9 +213,7 @@ async function email(
         return route;
       },
       onNoRoute: (emailMessage) => {
-        logger.warn("Email rejected - no UserAgent route", {
-          ...metadata,
-        });
+        logger.warn("Email rejected - no UserAgent route", metadata);
         rejectEmailSafely(
           emailMessage,
           "Unauthorized sender or unknown recipient",
@@ -269,22 +233,17 @@ async function email(
   } catch (error) {
     const { errorName, errorCode } = getSafeErrorMetadata(error);
 
-    const failureMetadata: EmailRoutingFailureMetadata = {
+    const failureMetadata = {
       ...metadata,
       errorName,
       routedToAgent,
     };
 
-    if (errorCode !== undefined) {
-      failureMetadata.errorCode = errorCode;
-    }
+    if (errorCode !== undefined) Object.assign(failureMetadata, { errorCode });
 
     logger.error("Top-level email routing failed", failureMetadata);
     rejectEmailSafely(message, "Service temporarily unavailable", logger, metadata);
   }
 }
 
-export default {
-  fetch,
-  email,
-};
+export default { fetch, email };

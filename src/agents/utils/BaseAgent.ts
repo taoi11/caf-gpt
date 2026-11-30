@@ -7,15 +7,13 @@
  * - BaseAgentDependencies: Injectable model and generation functions for BaseAgent workflows
  * - CreateModelDependencies: Injectable provider factories for model construction
  * - BaseAgent: Base agent with AI SDK integration and template-based prompts
- * - isOpenAIResponsesModel: Checks if a model uses the OpenAI Responses provider
  * - createModel: Routes native Workers AI or OpenAI Responses models through AI Gateway
  * - createProviderOptions: Creates model-specific provider options
- * - callLangChain: Plain-text model call used by one-call sub-agents
+ * - stopOnToolError: Stops a generation loop after a tool failure
  */
 
 import { createOpenAI } from "@ai-sdk/openai";
-import type { LanguageModel } from "ai";
-import { generateText } from "ai";
+import { generateText, type LanguageModel, type StepResult, type ToolSet } from "ai";
 import { createWorkersAI } from "workers-ai-provider";
 import { createGatewayFetch } from "workers-ai-provider/gateway";
 import type { AppConfig } from "../../config";
@@ -32,11 +30,7 @@ interface LLMCallParams {
   maxOutputTokens: number;
 }
 
-type JsonValue = string | number | boolean | null | JsonValue[] | JsonObject;
-
-type JsonObject = { [key: string]: JsonValue | undefined };
-
-type ModelProviderOptions = Record<string, JsonObject>;
+type ModelProviderOptions = NonNullable<Parameters<typeof generateText>[0]["providerOptions"]>;
 
 // Injectable provider factories used to construct an OpenAI Responses model.
 export interface CreateModelDependencies {
@@ -62,18 +56,13 @@ const OPENAI_RESPONSES_OPTIONS = {
   },
 } as const satisfies ModelProviderOptions;
 
-// Checks whether a model uses the OpenAI Responses provider through AI Gateway.
-function isOpenAIResponsesModel(model: string): boolean {
-  return model.startsWith(GPT_56_MODEL_PREFIX);
-}
-
 /** Creates model-specific reasoning and storage options for AI SDK calls. */
 export function createProviderOptions(model: string): ModelProviderOptions | undefined {
   if (model === "@cf/zai-org/glm-5.3" || model === "@cf/zai-org/glm-5.3-flash") {
     return { "workers-ai": { reasoning_effort: "high" } };
   }
 
-  return isOpenAIResponsesModel(model) ? OPENAI_RESPONSES_OPTIONS : undefined;
+  return model.startsWith(GPT_56_MODEL_PREFIX) ? OPENAI_RESPONSES_OPTIONS : undefined;
 }
 
 /** Routes native Workers AI models through the binding, retaining Responses for other models. */
@@ -104,9 +93,18 @@ export function createModel(
   return openai.responses(modelId);
 }
 
+/** Stops after the first failed tool step so the model cannot retry the failed call. */
+export function stopOnToolError<Tools extends ToolSet>({
+  steps,
+}: {
+  steps: Array<StepResult<Tools>>;
+}): boolean {
+  return steps.at(-1)?.content.some((part) => part.type === "tool-error") ?? false;
+}
+
+/** Shares model, prompt and document access among the agents. */
 export abstract class BaseAgent {
-  protected logger: Logger;
-  protected config: AppConfig;
+  protected logger = Logger.getInstance();
   protected promptManager: PromptManager;
   protected docRetriever: DocumentRetriever;
   protected dependencies: BaseAgentDependencies;
@@ -114,18 +112,12 @@ export abstract class BaseAgent {
 
   constructor(
     protected env: Env,
-    config: AppConfig,
+    protected config: AppConfig,
     dependencies: Partial<BaseAgentDependencies> = {}
   ) {
-    this.config = config;
-    this.logger = Logger.getInstance();
     this.promptManager = new PromptManager(env.ASSETS);
     this.docRetriever = new DocumentRetriever(env.R2_BUCKET);
-    this.dependencies = {
-      createModel,
-      generateText,
-      ...dependencies,
-    };
+    this.dependencies = { createModel, generateText, ...dependencies };
   }
 
   protected getCachedModel(model: string): LanguageModel {
@@ -157,11 +149,8 @@ export abstract class BaseAgent {
         prompt: rendered.user,
         temperature: params.temperature,
         maxOutputTokens: params.maxOutputTokens,
+        ...(providerOptions && { providerOptions }),
       };
-
-      if (providerOptions) {
-        Object.assign(generationOptions, { providerOptions });
-      }
 
       const result = await this.dependencies.generateText(generationOptions);
 
