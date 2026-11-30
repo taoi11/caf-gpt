@@ -1,10 +1,8 @@
 /**
  * src/email/components/QuotedHistory.ts
  *
- * Builds the Outlook-style quoted history written below the answer and signature in every
- * normal reply. The quote is the inbound email itself (its headers plus its full body), and that
- * body already carries the earlier history the sender's client quoted, so the whole chain carries
- * forward one level per reply. Nothing is rebuilt from storage.
+ * Outlook replies quote the inbound headers and body below the signature; the body already
+ * carries the older chain, so no history is rebuilt from storage.
  *
  * Top-level declarations:
  * - OUTLOOK_SENT_TIME_ZONE: Default time zone of the quoted Sent: line (nothing learned yet)
@@ -25,7 +23,7 @@
  * - collapseHeaderValue: Folds a header value onto one line
  * - isAllowedUrl: Checks a link or image URL against the allowed schemes
  * - sanitizeStyle: Keeps only allowlisted CSS declarations with inert values
- * - styleFunctionNames: Linear scan for CSS function names in a declaration value
+ * - styleFunctionNames: Scans CSS function names in linear time
  * - renderNodes: Serializes allowlisted DOM nodes back to HTML
  * - renderElement: Serializes one element (dropped, unwrapped, or kept with safe attributes)
  */
@@ -37,10 +35,7 @@ import type { Address } from "postal-mime";
 /** Default time zone of the quoted Sent: line, used only until the user's offset is known. */
 export const OUTLOOK_SENT_TIME_ZONE = "America/Edmonton";
 
-/**
- * Zone the quoted Sent: line is written in: a fixed UTC offset learned from the user's own
- * Outlook quote (agents/utils/SentTimeZone), or an IANA zone (the default).
- */
+/** Writes Sent in a learned fixed offset or an IANA time zone (default: Edmonton). */
 export type SentZone = { offsetMinutes: number } | { timeZone: string };
 
 /** Plain-text divider Outlook writes above a quoted header block (32 underscores). */
@@ -98,197 +93,52 @@ export interface QuoteSource {
 }
 
 /** Elements kept (with allowlisted attributes); anything else not dropped is unwrapped. */
-const ALLOWED_ELEMENTS: ReadonlySet<string> = new Set([
-  "a",
-  "abbr",
-  "b",
-  "big",
-  "blockquote",
-  "br",
-  "caption",
-  "center",
-  "cite",
-  "code",
-  "col",
-  "colgroup",
-  "dd",
-  "del",
-  "div",
-  "dl",
-  "dt",
-  "em",
-  "font",
-  "h1",
-  "h2",
-  "h3",
-  "h4",
-  "h5",
-  "h6",
-  "hr",
-  "i",
-  "img",
-  "ins",
-  "kbd",
-  "li",
-  "ol",
-  "p",
-  "pre",
-  "q",
-  "s",
-  "small",
-  "span",
-  "strike",
-  "strong",
-  "sub",
-  "sup",
-  "table",
-  "tbody",
-  "td",
-  "tfoot",
-  "th",
-  "thead",
-  "tr",
-  "tt",
-  "u",
-  "ul",
-]);
+const ALLOWED_ELEMENTS: ReadonlySet<string> = new Set(
+  `a abbr b big blockquote br caption center cite code col colgroup dd del div dl dt em font h1
+h2 h3 h4 h5 h6 hr i img ins kbd li ol p pre q s small span strike strong sub sup table tbody
+td tfoot th thead tr tt u ul`.split(/\s+/)
+);
 
 /** Elements dropped with everything inside them (active content, document chrome, forms). */
-const DROPPED_ELEMENTS: ReadonlySet<string> = new Set([
-  "applet",
-  "audio",
-  "base",
-  "button",
-  "canvas",
-  "embed",
-  "form",
-  "frame",
-  "frameset",
-  "head",
-  "iframe",
-  "input",
-  "link",
-  "math",
-  "meta",
-  "noscript",
-  "object",
-  "option",
-  "param",
-  "script",
-  "select",
-  "source",
-  "style",
-  "svg",
-  "template",
-  "textarea",
-  "title",
-  "track",
-  "video",
-  "xml",
-]);
+const DROPPED_ELEMENTS: ReadonlySet<string> = new Set(
+  `applet audio base button canvas embed form frame frameset head iframe input link math meta
+noscript object option param script select source style svg template textarea title track
+video xml`.split(/\s+/)
+);
 
 /** Void elements serialized without a closing tag. */
 const VOID_ELEMENTS: ReadonlySet<string> = new Set(["br", "col", "hr", "img"]);
 
 /** Presentational attributes kept as-is (href/src/style are checked separately). */
-const ALLOWED_ATTRIBUTES: ReadonlySet<string> = new Set([
-  "align",
-  "alt",
-  "bgcolor",
-  "border",
-  "cellpadding",
-  "cellspacing",
-  "class",
-  "color",
-  "colspan",
-  "dir",
-  "face",
-  "height",
-  "lang",
-  "nowrap",
-  "rowspan",
-  "size",
-  "span",
-  "start",
-  "title",
-  "type",
-  "valign",
-  "width",
-]);
+const ALLOWED_ATTRIBUTES: ReadonlySet<string> = new Set(
+  `align alt bgcolor border cellpadding cellspacing class color colspan dir face height lang
+nowrap rowspan size span start title type valign width`.split(/\s+/)
+);
 
 const ALLOWED_LINK_PATTERN = /^(?:https?:|mailto:|tel:|#)/i;
 const ALLOWED_IMAGE_PATTERN = /^(?:https?:|data:image\/(?:png|gif|jpeg|jpg|webp);base64,)/i;
 
 /** Inline CSS properties kept (plus any `mso-*` Outlook property); all others are dropped. */
-const ALLOWED_STYLE_PROPERTIES: ReadonlySet<string> = new Set([
-  "background",
-  "background-color",
-  "border",
-  "border-bottom",
-  "border-bottom-color",
-  "border-bottom-style",
-  "border-bottom-width",
-  "border-collapse",
-  "border-color",
-  "border-left",
-  "border-left-color",
-  "border-left-style",
-  "border-left-width",
-  "border-right",
-  "border-right-color",
-  "border-right-style",
-  "border-right-width",
-  "border-spacing",
-  "border-style",
-  "border-top",
-  "border-top-color",
-  "border-top-style",
-  "border-top-width",
-  "border-width",
-  "color",
-  "direction",
-  "display",
-  "font",
-  "font-family",
-  "font-size",
-  "font-style",
-  "font-variant",
-  "font-weight",
-  "height",
-  "letter-spacing",
-  "line-height",
-  "list-style-type",
-  "margin",
-  "margin-bottom",
-  "margin-left",
-  "margin-right",
-  "margin-top",
-  "max-width",
-  "min-width",
-  "overflow-wrap",
-  "padding",
-  "padding-bottom",
-  "padding-left",
-  "padding-right",
-  "padding-top",
-  "table-layout",
-  "text-align",
-  "text-decoration",
-  "text-indent",
-  "text-transform",
-  "vertical-align",
-  "white-space",
-  "width",
-  "word-break",
-  "word-wrap",
-]);
+const ALLOWED_STYLE_PROPERTIES: ReadonlySet<string> = new Set(
+  `background background-color border border-bottom border-bottom-color border-bottom-style
+border-bottom-width border-collapse border-color border-left border-left-color
+border-left-style border-left-width border-right border-right-color border-right-style
+border-right-width border-spacing border-style border-top border-top-color border-top-style
+border-top-width border-width color direction display font font-family font-size font-style
+font-variant font-weight height letter-spacing line-height list-style-type margin
+margin-bottom margin-left margin-right margin-top max-width min-width overflow-wrap padding
+padding-bottom padding-left padding-right padding-top table-layout text-align text-decoration
+text-indent text-transform vertical-align white-space width word-break word-wrap`.split(/\s+/)
+);
 
 /** Characters a kept CSS value may use: no escapes, comments, at-rules, or angle brackets. */
 const SAFE_STYLE_VALUE_PATTERN = /^[a-z0-9#%.,\s"'\-+!/()]*$/i;
 const STYLE_PROPERTY_PATTERN = /^-?[a-z][a-z0-9-]*$/;
 
 /** The only CSS functions a kept value may call (colours); url(), image-set(), etc. are dropped. */
-const ALLOWED_STYLE_FUNCTIONS: ReadonlySet<string> = new Set(["rgb", "rgba", "hsl", "hsla"]);
+const STYLE_FUNCTION_NAMES = ["rgb", "rgba", "hsl", "hsla"];
+const ALLOWED_STYLE_FUNCTIONS: ReadonlySet<string> = new Set(STYLE_FUNCTION_NAMES);
+const MAX_STYLE_FUNCTION_NAME_LENGTH = Math.max(...STYLE_FUNCTION_NAMES.map((name) => name.length));
 
 const OUTLOOK_SENT_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
   year: "numeric",
@@ -301,11 +151,7 @@ const OUTLOOK_SENT_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = {
 
 const OUTLOOK_SENT_FORMATS = new Map<string, Intl.DateTimeFormat>();
 
-/**
- * Formats parsed mailboxes the way Outlook's quoted header shows them: `Name <address>` when a
- * display name is present, otherwise the bare address. Group members are flattened.
- * @param addresses - postal-mime address list
- */
+/** Formats mailboxes as Outlook does (name and address or bare address), flattening groups. */
 export function formatOutlookMailbox(addresses: Address[] | undefined): string[] {
   return (addresses ?? [])
     .flatMap((entry) => (entry.group ? entry.group : [entry]))
@@ -318,13 +164,7 @@ export function formatOutlookMailbox(addresses: Address[] | undefined): string[]
     });
 }
 
-/**
- * Formats a date as Outlook's quoted Sent: value, for example `October 28, 2026 11:29 AM` (no
- * weekday, no "at", matching Outlook's reply header). A learned offset shifts the instant and
- * formats it as UTC wall-clock time; otherwise the IANA zone (default America/Edmonton) applies.
- * @param date - Inbound Date header value
- * @param zone - Zone to write the time in
- */
+/** Formats an Outlook en-US Sent value (no weekday or “at”), using a learned offset or IANA zone. */
 export function formatOutlookSentDate(
   date: Date,
   zone: SentZone = { timeZone: OUTLOOK_SENT_TIME_ZONE }
@@ -346,15 +186,7 @@ export function formatOutlookSentDate(
   return `${parts.get("month")} ${parts.get("day")}, ${parts.get("year")} ${parts.get("hour")}:${parts.get("minute")} ${parts.get("dayPeriod")}`;
 }
 
-/**
- * Sanitizes inbound HTML for embedding in our reply. Allowlist only: scripts, styles, forms,
- * frames, media, and the inbound html/head/body wrappers are removed (body content is kept),
- * comments are dropped, unknown elements are unwrapped to their content, event handlers and
- * other unlisted attributes are dropped, links keep only http(s)/mailto/tel/# targets, images
- * keep only http(s) or inline raster data sources, and inline styles that can run code or load
- * resources are dropped. Text and attribute values are re-escaped on output.
- * @param html - Raw inbound HTML body
- */
+/** Re-escapes and serializes only allowed tags, attributes, and CSS; unwraps harmless wrappers. */
 export function sanitizeQuotedHtml(html: string): SanitizedHtml {
   const document = parseDocument(html, { decodeEntities: true, lowerCaseTags: true });
   const counter = { removed: 0 };
@@ -362,13 +194,7 @@ export function sanitizeQuotedHtml(html: string): SanitizedHtml {
   return { html: renderNodes(document.children, counter), removedNodes: counter.removed };
 }
 
-/**
- * Builds the Outlook-style quote of one inbound email: a divider, the From/Sent/To/(Cc)/Subject
- * block, then the inbound body (sanitized HTML when present, otherwise escaped text). Fails with a
- * fixed reason instead of guessing when the headers, sender, or Date are missing.
- * @param source - Inbound headers and bodies
- * @param sentZone - Zone of the Sent: line (learned offset, saved offset, or the default)
- */
+/** Quotes an inbound email in HTML/text, failing with fixed reasons rather than guessing headers. */
 export function buildQuotedHistory(
   source: QuoteSource,
   sentZone: SentZone = { timeZone: OUTLOOK_SENT_TIME_ZONE }
@@ -388,56 +214,51 @@ export function buildQuotedHistory(
   const to = headers.to.map(collapseHeaderValue).join("; ");
   const cc = headers.cc.map(collapseHeaderValue).join("; ");
   const subject = collapseHeaderValue(source.subject);
-  const quotedHtml = (source.html ?? "").trim().length > 0;
-
-  let bodyHtml: string;
-  let removedNodes = 0;
+  const inboundHtml = source.html ?? "";
+  const quotedHtml = inboundHtml.trim().length > 0;
+  let body: SanitizedHtml;
 
   if (quotedHtml) {
     try {
-      const sanitized = sanitizeQuotedHtml(source.html ?? "");
-      bodyHtml = sanitized.html;
-      removedNodes = sanitized.removedNodes;
+      body = sanitizeQuotedHtml(inboundHtml);
     } catch {
       return { ok: false, reason: "quote_sanitize_failed" };
     }
   } else {
-    bodyHtml = textToOutlookHtml(source.body);
+    body = { html: textToOutlookHtml(source.body), removedNodes: 0 };
   }
 
-  const headerLines = [
-    `<b>From:</b> ${escapeHtml(from)}`,
-    `<b>Sent:</b> ${escapeHtml(sent)}`,
-    `<b>To:</b> ${escapeHtml(to)}`,
-    ...(cc.length > 0 ? [`<b>Cc:</b> ${escapeHtml(cc)}`] : []),
-    `<b>Subject:</b> ${escapeHtml(subject)}`,
+  const headerFields = [
+    ["From", from],
+    ["Sent", sent],
+    ["To", to],
   ];
+
+  if (cc) headerFields.push(["Cc", cc]);
+  headerFields.push(["Subject", subject]);
+
+  const htmlHeaders = headerFields
+    .map(([label, value]) => `<b>${label}:</b> ${escapeHtml(value)}`)
+    .join("<br>\n");
+
+  const textHeaders = headerFields.map(([label, value]) => `${label}: ${value}`).join("\n");
 
   const html = `<p class=MsoNormal>&nbsp;</p>
 <div style='${OUTLOOK_HTML_RULE_STYLE}'>
-<p class=MsoNormal>${headerLines.join("<br>\n")}</p>
+<p class=MsoNormal>${htmlHeaders}</p>
 </div>
 <p class=MsoNormal>&nbsp;</p>
 <div>
-${bodyHtml}
+${body.html}
 </div>`;
 
-  const textLines = [
-    OUTLOOK_TEXT_RULE,
-    `From: ${from}`,
-    `Sent: ${sent}`,
-    `To: ${to}`,
-    ...(cc.length > 0 ? [`Cc: ${cc}`] : []),
-    `Subject: ${subject}`,
-  ];
+  const text = `${OUTLOOK_TEXT_RULE}\n${textHeaders}\n\n${source.body.trim()}`;
+  const sourceBytes = new TextEncoder().encode(quotedHtml ? inboundHtml : source.body).byteLength;
 
-  const text = `${textLines.join("\n")}\n\n${source.body.trim()}`;
-
-  const sourceBytes = new TextEncoder().encode(
-    quotedHtml ? (source.html ?? "") : source.body
-  ).byteLength;
-
-  return { ok: true, quote: { html, text, quotedHtml, sourceBytes, removedNodes } };
+  return {
+    ok: true,
+    quote: { html, text, quotedHtml, sourceBytes, removedNodes: body.removedNodes },
+  };
 }
 
 /** Escapes text for HTML element content and quoted attribute values. */
@@ -478,12 +299,8 @@ function isAllowedUrl(value: string, pattern: RegExp): boolean {
   return pattern.test(compact);
 }
 
-/**
- * Lists the CSS function names in a value, e.g. "rgb" for "rgb(1,2,3)".
- * Single pass per "(" so scanning stays linear in the value length.
- * @param value - CSS declaration value
- */
-function styleFunctionNames(value: string): string[] {
+/** Scans one segment per opening parenthesis; rejects names too long to be allowlisted. */
+function styleFunctionNames(value: string): string[] | undefined {
   const names: string[] = [];
   let segmentStart = 0;
 
@@ -493,7 +310,12 @@ function styleFunctionNames(value: string): string[] {
     while (end > segmentStart && /\s/.test(value[end - 1])) end -= 1;
     let start = end;
 
-    while (start > segmentStart && /[a-z-]/i.test(value[start - 1])) start -= 1;
+    while (start > segmentStart && /[a-z-]/i.test(value[start - 1])) {
+      start -= 1;
+
+      if (end - start > MAX_STYLE_FUNCTION_NAME_LENGTH) return undefined;
+    }
+
     names.push(value.slice(start, end).toLowerCase());
     segmentStart = open + 1;
   }
@@ -501,13 +323,7 @@ function styleFunctionNames(value: string): string[] {
   return names;
 }
 
-/**
- * Keeps only allowlisted inline CSS declarations whose values cannot run code or load resources:
- * no escapes, comments, or at-rules, and no functions other than rgb/rgba/hsl/hsla (so url(),
- * image-set(), expression() and the like are dropped). Returns undefined when nothing is kept.
- * @param value - Raw style attribute value (entities already decoded)
- * @param counter - Running count of dropped declarations
- */
+/** Keeps CSS declarations on the property allowlist (or mso-*) with inert values only. */
 function sanitizeStyle(value: string, counter: { removed: number }): string | undefined {
   const kept: string[] = [];
 
@@ -522,7 +338,7 @@ function sanitizeStyle(value: string, counter: { removed: number }): string | un
       STYLE_PROPERTY_PATTERN.test(property) &&
       (ALLOWED_STYLE_PROPERTIES.has(property) || property.startsWith("mso-")) &&
       SAFE_STYLE_VALUE_PATTERN.test(propertyValue) &&
-      styleFunctionNames(propertyValue).every((name) => ALLOWED_STYLE_FUNCTIONS.has(name));
+      styleFunctionNames(propertyValue)?.every((name) => ALLOWED_STYLE_FUNCTIONS.has(name));
 
     if (safe) {
       kept.push(`${property}:${propertyValue}`);
@@ -534,11 +350,7 @@ function sanitizeStyle(value: string, counter: { removed: number }): string | un
   return kept.length > 0 ? kept.join(";") : undefined;
 }
 
-/**
- * Serializes nodes back to HTML, keeping only allowlisted elements and attributes.
- * @param nodes - Parsed child nodes
- * @param counter - Running count of dropped nodes and attributes
- */
+/** Serializes sanitized nodes and increments the drop count for discarded nodes. */
 function renderNodes(nodes: ChildNode[], counter: { removed: number }): string {
   let output = "";
 

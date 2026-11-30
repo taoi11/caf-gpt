@@ -45,6 +45,11 @@ describe("EmailValidator", () => {
       expect(isValidEmailAddress(longEmail)).toBe(false);
     });
 
+    it("handles display names without accepting a raw padded mailbox", () => {
+      expect(isValidEmailAddress("Option <admin+tag@domain.org>")).toBe(true);
+      expect(isValidEmailAddress(" admin+tag@domain.org ")).toBe(false);
+    });
+
     it("should handle edge cases", () => {
       expect(validateUntrustedEmailAddress(null)).toBe(false);
       expect(validateUntrustedEmailAddress(undefined)).toBe(false);
@@ -53,105 +58,66 @@ describe("EmailValidator", () => {
   });
 
   describe("validateEmailContent", () => {
-    const createValidEmail = (): ParsedEmailData => ({
-      envelopeFrom: "sender@forces.gc.ca",
-      envelopeTo: "agent@caf-gpt.com",
-      from: "sender@forces.gc.ca",
-      replyTo: [],
-      replyToPresent: false,
-      to: ["recipient@forces.gc.ca"],
-      subject: "Test Subject",
-      body: "Test email body content.",
-      html: undefined,
-      messageId: "<test-123@forces.gc.ca>",
-      date: new Date(),
-      cc: [],
-    });
+    /** Validates a current, well-formed email with the provided overrides. */
+    function validate(overrides: Partial<ParsedEmailData> = {}) {
+      return validateEmailContent({
+        envelopeFrom: "sender@forces.gc.ca",
+        envelopeTo: "agent@caf-gpt.com",
+        from: "sender@forces.gc.ca",
+        replyTo: [],
+        replyToPresent: false,
+        to: ["recipient@forces.gc.ca"],
+        subject: "Test Subject",
+        body: "Test email body content.",
+        cc: [],
+        messageId: "<test-123@forces.gc.ca>",
+        date: new Date(),
+        ...overrides,
+      });
+    }
 
-    it("should validate a well-formed email", () => {
-      const result = validateEmailContent(createValidEmail());
+    it.each([
+      ["a well-formed email", {}],
+      ["an HTML-only email", { body: "   ", html: "<div><p>Hello</p><p>World</p></div>" }],
+    ])("accepts %s with no errors", (_label, overrides) => {
+      const result = validate(overrides);
       expect(result.isValid).toBe(true);
       expect(result.errors).toHaveLength(0);
     });
 
-    it("should reject emails without sender", () => {
-      const email = createValidEmail();
-      email.from = "";
-      const result = validateEmailContent(email);
+    it.each([
+      ["Missing sender address", { from: "" }],
+      ["Email body is empty", { body: "   " }],
+      ["Email body exceeds size limit", { body: "A".repeat(1_000_001) }],
+      ["Email HTML body exceeds size limit", { body: "   ", html: "A".repeat(1_000_001) }],
+      ["Invalid Message-ID format", { messageId: "invalid-message-id" }],
+      ["Subject exceeds safe single-line length", { subject: "A".repeat(901) }],
+    ])("rejects %s", (message, overrides) => {
+      const result = validate(overrides);
       expect(result.isValid).toBe(false);
-      expect(result.errors).toContain("Missing sender address");
+      expect(result.errors).toContain(message);
     });
 
-    it("should reject emails with invalid sender format", () => {
-      const email = createValidEmail();
-      email.from = "invalid-email";
-      const result = validateEmailContent(email);
+    it("rejects a malformed sender with a format error", () => {
+      const result = validate({ from: "invalid-email" });
       expect(result.isValid).toBe(false);
       expect(result.errors[0]).toContain("Invalid sender email format");
     });
 
-    it("should warn about missing subject", () => {
-      const email = createValidEmail();
-      email.subject = "";
-      const result = validateEmailContent(email);
-      expect(result.isValid).toBe(true); // Warning, not error
+    it("warns about a missing subject without rejecting it", () => {
+      const result = validate({ subject: "" });
+      expect(result.isValid).toBe(true);
       expect(result.warnings).toContain("Missing email subject");
     });
 
-    it("should warn about unusually long subject", () => {
-      const email = createValidEmail();
-      email.subject = "A".repeat(201);
-      const result = validateEmailContent(email);
-      expect(result.warnings).toContain("Subject line is unusually long");
-    });
-
-    it("should reject emails with empty body", () => {
-      const email = createValidEmail();
-      email.body = "   ";
-      const result = validateEmailContent(email);
-      expect(result.isValid).toBe(false);
-      expect(result.errors).toContain("Email body is empty");
-    });
-
-    it("should accept HTML-only emails", () => {
-      const email = createValidEmail();
-      email.body = "   ";
-      email.html = "<div><p>Hello</p><p>World</p></div>";
-      const result = validateEmailContent(email);
-      expect(result.isValid).toBe(true);
-      expect(result.errors).toHaveLength(0);
-    });
-
-    it("should reject emails exceeding size limit", () => {
-      const email = createValidEmail();
-      email.body = "A".repeat(1000001);
-      const result = validateEmailContent(email);
-      expect(result.isValid).toBe(false);
-      expect(result.errors).toContain("Email body exceeds size limit");
-    });
-
-    it("should reject emails with oversized HTML body", () => {
-      const email = createValidEmail();
-      email.body = "   ";
-      email.html = "A".repeat(1000001);
-      const result = validateEmailContent(email);
-      expect(result.isValid).toBe(false);
-      expect(result.errors).toContain("Email HTML body exceeds size limit");
-    });
-
-    it("should warn about suspicious content", () => {
-      const email = createValidEmail();
-      email.body = "URGENT: Click here for free money!";
-      const result = validateEmailContent(email);
-      expect(result.warnings).toContain("Email contains potentially suspicious content");
-    });
-
-    it("should reject invalid Message-ID format", () => {
-      const email = createValidEmail();
-      email.messageId = "invalid-message-id";
-      const result = validateEmailContent(email);
-      expect(result.isValid).toBe(false);
-      expect(result.errors).toContain("Invalid Message-ID format");
+    it.each([
+      ["Subject line is unusually long", { subject: "A".repeat(201) }],
+      [
+        "Email contains potentially suspicious content",
+        { body: "URGENT: Click here for free money!" },
+      ],
+    ])("warns: %s", (warning, overrides) => {
+      expect(validate(overrides).warnings).toContain(warning);
     });
 
     it.each([
@@ -160,35 +126,22 @@ describe("EmailValidator", () => {
       ["in reply to", "inReplyTo", "<id@forces.gc.ca>\u0000"],
       ["references", "references", "<root@forces.gc.ca>\n<next@forces.gc.ca>"],
     ])("rejects control characters in %s", (_label, field, value) => {
-      const email = createValidEmail();
-      Object.assign(email, { [field]: value });
-
-      expect(validateEmailContent(email).isValid).toBe(false);
+      expect(validate({ [field]: value }).isValid).toBe(false);
     });
 
     it("allows malformed non-control References tokens for outbound filtering", () => {
-      const email = createValidEmail();
-      email.references = "<root@forces.gc.ca> malformed <next@forces.gc.ca>";
-
-      expect(validateEmailContent(email).isValid).toBe(true);
+      expect(
+        validate({ references: "<root@forces.gc.ca> malformed <next@forces.gc.ca>" }).isValid
+      ).toBe(true);
     });
 
-    it("should warn about old emails", () => {
-      const email = createValidEmail();
-      const oldDate = new Date();
-      oldDate.setDate(oldDate.getDate() - 31);
-      email.date = oldDate;
-      const result = validateEmailContent(email);
-      expect(result.warnings).toContain("Email is more than 30 days old");
-    });
-
-    it("should warn about future dates", () => {
-      const email = createValidEmail();
-      const futureDate = new Date();
-      futureDate.setDate(futureDate.getDate() + 2);
-      email.date = futureDate;
-      const result = validateEmailContent(email);
-      expect(result.warnings).toContain("Email date is in the future");
+    it.each([
+      [-31, "Email is more than 30 days old"],
+      [2, "Email date is in the future"],
+    ])("warns for a date %i days from now", (days, warning) => {
+      const date = new Date();
+      date.setDate(date.getDate() + days);
+      expect(validate({ date }).warnings).toContain(warning);
     });
   });
 

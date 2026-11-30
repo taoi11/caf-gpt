@@ -16,6 +16,7 @@
  * - toLoggableQuoteDiagnostics: Keeps only allowlisted boolean/count/reason quoted-history fields
  * - SentZoneDiagnostics / LoggableSentZoneDiagnostics: Quoted Sent: zone log fields (source, offset, flag, reason)
  * - toLoggableSentZoneDiagnostics: Keeps only allowlisted Sent: zone fields
+ * - omitUndefinedFields: Drops absent fields from validated log objects
  * - getLogSafeDomain: Extracts a log-safe domain from an email address
  * - createEmailRef: Generates a random per-message correlation id
  * - getEmailRefFromHeaders: Reads the Worker-assigned emailRef, or generates a fresh one
@@ -40,91 +41,33 @@ const EMAIL_REF_PATTERN = /^[0-9a-f]{16}$/;
 const EMAIL_REF_HEX_LENGTH = 16;
 
 /** Error names known to be fixed class names (JS built-ins, platform, app, and AI SDK errors). */
-const LOGGABLE_ERROR_NAMES: ReadonlySet<string> = new Set([
-  // JavaScript and Web Platform
-  "Error",
-  "AggregateError",
-  "EvalError",
-  "RangeError",
-  "ReferenceError",
-  "SyntaxError",
-  "TypeError",
-  "URIError",
-  "AbortError",
-  "TimeoutError",
-  "NetworkError",
-  "DataError",
-  "OperationError",
-  "NotSupportedError",
-  "InvalidStateError",
-  "DOMException",
-  "ZodError",
-  "UnknownError",
-  // App errors (src/errors.ts)
-  "EmailCompositionError",
-  "QuotedHistoryError",
-  "EmailParsingError",
-  "EmailThreadingError",
-  "EmailValidationError",
-  "AgentTimeoutError",
-  "AgentAPIError",
-  "AgentValidationError",
-  "StorageNotFoundError",
-  "StorageConnectionError",
-  "StorageValidationError",
-  // Workers AI binding (workerd src/cloudflare/internal/ai-api.ts default names)
-  "InferenceUpstreamError",
-  "AiInternalError",
-  // Vercel AI SDK (every AI_* name in the pinned ai / @ai-sdk/provider builds; drift-tested)
-  "AI_APICallError",
-  "AI_DownloadError",
-  "AI_EmptyResponseBodyError",
-  "AI_InvalidArgumentError",
-  "AI_InvalidDataContentError",
-  "AI_InvalidMessageRoleError",
-  "AI_InvalidPromptError",
-  "AI_InvalidResponseDataError",
-  "AI_InvalidStreamPartError",
-  "AI_InvalidToolApprovalError",
-  "AI_InvalidToolInputError",
-  "AI_JSONParseError",
-  "AI_LoadAPIKeyError",
-  "AI_LoadSettingError",
-  "AI_MessageConversionError",
-  "AI_MissingToolResultsError",
-  "AI_NoContentGeneratedError",
-  "AI_NoImageGeneratedError",
-  "AI_NoObjectGeneratedError",
-  "AI_NoOutputGeneratedError",
-  "AI_NoSpeechGeneratedError",
-  "AI_NoSuchModelError",
-  "AI_NoSuchProviderError",
-  "AI_NoSuchToolError",
-  "AI_NoTranscriptGeneratedError",
-  "AI_NoVideoGeneratedError",
-  "AI_RetryError",
-  "AI_TooManyEmbeddingValuesForCallError",
-  "AI_ToolCallNotFoundForApprovalError",
-  "AI_ToolCallRepairError",
-  "AI_TypeValidationError",
-  "AI_UIMessageStreamError",
-  "AI_UnsupportedFunctionalityError",
-  "AI_UnsupportedModelVersionError",
-]);
+const LOGGABLE_ERROR_NAMES: ReadonlySet<string> = new Set(
+  `Error AggregateError EvalError RangeError ReferenceError SyntaxError TypeError URIError
+AbortError TimeoutError NetworkError DataError OperationError NotSupportedError
+InvalidStateError DOMException ZodError UnknownError EmailCompositionError QuotedHistoryError
+EmailParsingError EmailThreadingError EmailValidationError AgentTimeoutError AgentAPIError
+AgentValidationError StorageNotFoundError StorageConnectionError StorageValidationError
+InferenceUpstreamError AiInternalError AI_APICallError AI_DownloadError
+AI_EmptyResponseBodyError AI_InvalidArgumentError AI_InvalidDataContentError
+AI_InvalidMessageRoleError AI_InvalidPromptError AI_InvalidResponseDataError
+AI_InvalidStreamPartError AI_InvalidToolApprovalError AI_InvalidToolInputError
+AI_JSONParseError AI_LoadAPIKeyError AI_LoadSettingError AI_MessageConversionError
+AI_MissingToolResultsError AI_NoContentGeneratedError AI_NoImageGeneratedError
+AI_NoObjectGeneratedError AI_NoOutputGeneratedError AI_NoSpeechGeneratedError
+AI_NoSuchModelError AI_NoSuchProviderError AI_NoSuchToolError AI_NoTranscriptGeneratedError
+AI_NoVideoGeneratedError AI_RetryError AI_TooManyEmbeddingValuesForCallError
+AI_ToolCallNotFoundForApprovalError AI_ToolCallRepairError AI_TypeValidationError
+AI_UIMessageStreamError AI_UnsupportedFunctionalityError AI_UnsupportedModelVersionError`.split(
+    /\s+/
+  )
+);
 
 /** Error codes known to be fixed values (app error codes from src/errors.ts). */
-const LOGGABLE_ERROR_CODES: ReadonlySet<string> = new Set([
-  "EMAIL_COMPOSITION_ERROR",
-  "EMAIL_PARSING_ERROR",
-  "EMAIL_THREADING_ERROR",
-  "EMAIL_VALIDATION_ERROR",
-  "AGENT_TIMEOUT_ERROR",
-  "AGENT_API_ERROR",
-  "AGENT_VALIDATION_ERROR",
-  "STORAGE_NOT_FOUND",
-  "STORAGE_CONNECTION_ERROR",
-  "STORAGE_VALIDATION_ERROR",
-]);
+const LOGGABLE_ERROR_CODES: ReadonlySet<string> = new Set(
+  `EMAIL_COMPOSITION_ERROR EMAIL_PARSING_ERROR EMAIL_THREADING_ERROR EMAIL_VALIDATION_ERROR
+AGENT_TIMEOUT_ERROR AGENT_API_ERROR AGENT_VALIDATION_ERROR STORAGE_NOT_FOUND
+STORAGE_CONNECTION_ERROR STORAGE_VALIDATION_ERROR`.split(/\s+/)
+);
 
 /** Workers AI binding error names whose message starts with a numeric `<code>: ` prefix. */
 const AI_BINDING_ERROR_NAMES: ReadonlySet<string> = new Set([
@@ -135,11 +78,7 @@ const AI_BINDING_ERROR_NAMES: ReadonlySet<string> = new Set([
 /** Leading numeric code of a Workers AI binding error message (digits only, nothing after the colon). */
 const AI_UPSTREAM_CODE_PATTERN = /^(\d{1,6}):/;
 
-/**
- * Returns the numeric Workers AI error code (for example 5006) from a binding error, or undefined.
- * Only the leading digits are returned; the message text itself is never returned or logged.
- * @param error - Value caught from env.AI.run
- */
+/** Takes only the leading numeric code of a Workers AI binding error; never its message. */
 export function getAiUpstreamCode<ErrorValue>(error: ErrorValue): number | undefined {
   if (!(error instanceof Error) || !AI_BINDING_ERROR_NAMES.has(error.name)) return undefined;
   const match = AI_UPSTREAM_CODE_PATTERN.exec(error.message);
@@ -194,34 +133,22 @@ const ToolReadDiagnosticsLogSchema = z
 /** Read_file research log fields after the allowlist. */
 export type LoggableToolReadDiagnostics = z.infer<typeof ToolReadDiagnosticsLogSchema>;
 
-/**
- * Returns read_file research diagnostics as log fields: the fixed outcome code plus call, read,
- * bad-call, step, index-row, and skipped-row counts. Anything else (the question, document ids,
- * titles, bodies, prompts, model output, unknown fields) is dropped, so a caller bug cannot leak
- * content into logs.
- * @param diagnostics - Counts and reason from ToolReadingAgent
- */
+/** Projects only allowlisted reason/count fields, omitting absent or invalid values. */
 export function toLoggableToolReadDiagnostics(
   diagnostics: ToolReadDiagnostics
 ): LoggableToolReadDiagnostics {
-  const parsed = ToolReadDiagnosticsLogSchema.parse(diagnostics);
-  const fields: LoggableToolReadDiagnostics = {};
+  const { readReason, totalCalls, successfulReads, badCalls, steps, indexRows, skippedRows } =
+    ToolReadDiagnosticsLogSchema.parse(diagnostics);
 
-  if (parsed.readReason !== undefined) fields.readReason = parsed.readReason;
-
-  if (parsed.totalCalls !== undefined) fields.totalCalls = parsed.totalCalls;
-
-  if (parsed.successfulReads !== undefined) fields.successfulReads = parsed.successfulReads;
-
-  if (parsed.badCalls !== undefined) fields.badCalls = parsed.badCalls;
-
-  if (parsed.steps !== undefined) fields.steps = parsed.steps;
-
-  if (parsed.indexRows !== undefined) fields.indexRows = parsed.indexRows;
-
-  if (parsed.skippedRows !== undefined) fields.skippedRows = parsed.skippedRows;
-
-  return fields;
+  return omitUndefinedFields({
+    readReason,
+    totalCalls,
+    successfulReads,
+    badCalls,
+    steps,
+    indexRows,
+    skippedRows,
+  });
 }
 
 /** Quoted-history facts a caller may offer for logging (flags, counts, and a fixed reason). */
@@ -237,8 +164,8 @@ export interface QuoteDiagnostics {
 const QuoteDiagnosticsLogSchema = z.object({
   quotedHistoryIncluded: z.boolean().catch(false),
   quotedHtml: z.boolean().optional().catch(undefined),
-  quoteSourceBytes: z.number().int().nonnegative().optional().catch(undefined),
-  quoteRemovedNodes: z.number().int().nonnegative().optional().catch(undefined),
+  quoteSourceBytes: LoggableCountSchema,
+  quoteRemovedNodes: LoggableCountSchema,
   quoteFailureReason: z
     .enum([
       "quote_missing_headers",
@@ -253,29 +180,25 @@ const QuoteDiagnosticsLogSchema = z.object({
 /** Quoted-history log fields after the allowlist (unknown keys stripped). */
 export type LoggableQuoteDiagnostics = z.infer<typeof QuoteDiagnosticsLogSchema>;
 
-/**
- * Returns quoted-history diagnostics as log fields: whether the quote was included, whether it
- * embedded HTML, the source byte count, the sanitizer drop count, and the fixed failure reason.
- * Anything else (names, addresses, subjects, bodies, header values) is dropped.
- * @param diagnostics - Quoted-history facts from UserAgent.sendReply
- */
+/** Projects only quote flags/counts and fixed failure reasons, never header or body data. */
 export function toLoggableQuoteDiagnostics(
   diagnostics: QuoteDiagnostics
 ): LoggableQuoteDiagnostics {
-  const parsed = QuoteDiagnosticsLogSchema.parse(diagnostics);
-  const fields: LoggableQuoteDiagnostics = { quotedHistoryIncluded: parsed.quotedHistoryIncluded };
+  const {
+    quotedHistoryIncluded,
+    quotedHtml,
+    quoteSourceBytes,
+    quoteRemovedNodes,
+    quoteFailureReason,
+  } = QuoteDiagnosticsLogSchema.parse(diagnostics);
 
-  if (parsed.quotedHtml !== undefined) fields.quotedHtml = parsed.quotedHtml;
-
-  if (parsed.quoteSourceBytes !== undefined) fields.quoteSourceBytes = parsed.quoteSourceBytes;
-
-  if (parsed.quoteRemovedNodes !== undefined) fields.quoteRemovedNodes = parsed.quoteRemovedNodes;
-
-  if (parsed.quoteFailureReason !== undefined) {
-    fields.quoteFailureReason = parsed.quoteFailureReason;
-  }
-
-  return fields;
+  return omitUndefinedFields({
+    quotedHistoryIncluded,
+    quotedHtml,
+    quoteSourceBytes,
+    quoteRemovedNodes,
+    quoteFailureReason,
+  });
 }
 
 /** Quoted Sent: zone facts a caller may offer for logging (no quoted text, times, or IDs). */
@@ -311,76 +234,59 @@ export interface LoggableSentZoneDiagnostics {
   quoteSentReason?: SentZoneReason;
 }
 
-/**
- * Returns the quoted Sent: zone as log fields: where the zone came from, the offset used (minutes
- * east of UTC), whether CAF-GPT's own quoted Sent: line was found, and the fixed failure reason.
- * The quoted text, its times, addresses, and Message-IDs are never logged.
- * @param diagnostics - SentZoneDecision from resolveSentZone
- */
+/** Projects source, offset, found flag and fixed reason; never quoted times, addresses or IDs. */
 export function toLoggableSentZoneDiagnostics(
   diagnostics: SentZoneDiagnostics
 ): LoggableSentZoneDiagnostics {
-  const parsed = SentZoneDiagnosticsLogSchema.parse(diagnostics);
+  const { source, lineFound, offsetMinutes, reason } =
+    SentZoneDiagnosticsLogSchema.parse(diagnostics);
 
-  const fields: LoggableSentZoneDiagnostics = {
-    quoteSentZoneSource: parsed.source,
-    quoteSentLineFound: parsed.lineFound,
-  };
-
-  if (parsed.offsetMinutes !== undefined) fields.quoteSentOffsetMinutes = parsed.offsetMinutes;
-
-  if (parsed.reason !== undefined) fields.quoteSentReason = parsed.reason;
-
-  return fields;
+  return omitUndefinedFields({
+    quoteSentZoneSource: source,
+    quoteSentLineFound: lineFound,
+    quoteSentOffsetMinutes: offsetMinutes,
+    quoteSentReason: reason,
+  });
 }
 
-/**
- * Returns the error name when it is allowlisted, otherwise OTHER_ERROR_NAME.
- * Unknown names are never logged raw, since a dependency could place user content in them.
- * @param name - Error.name value
- */
+/** Drops undefined own fields after the caller validates the log object. */
+function omitUndefinedFields<Fields extends object>(fields: Fields): Fields {
+  const result = { ...fields };
+
+  for (const [key, value] of Object.entries(result)) {
+    if (value === undefined) Reflect.deleteProperty(result, key);
+  }
+
+  return result;
+}
+
+/** Returns an allowlisted error name, or the fixed placeholder to avoid leaking content. */
 export function toLoggableErrorName(name: string | undefined): string {
   return name !== undefined && LOGGABLE_ERROR_NAMES.has(name) ? name : OTHER_ERROR_NAME;
 }
 
-/**
- * Returns the error code when it is allowlisted, otherwise OTHER_ERROR_CODE.
- * @param code - Error code value
- */
+/** Returns an allowlisted error code, or the fixed placeholder. */
 export function toLoggableErrorCode(code: string): string {
   return LOGGABLE_ERROR_CODES.has(code) ? code : OTHER_ERROR_CODE;
 }
 
-/**
- * Extracts the lowercase domain of an email address for logs; never returns the local part.
- * @param address - Raw or normalized email address (display-name forms accepted)
- */
+/** Extracts a validated lowercase domain only; display names and local parts never pass. */
 export function getLogSafeDomain(address?: string | null): string {
   const normalized = normalizeEmailAddress(address);
   const at = normalized.lastIndexOf("@");
 
-  if (at < 0) {
-    return "";
-  }
-
+  if (at < 0) return "";
   const domain = normalized.slice(at + 1);
 
   return SAFE_DOMAIN_PATTERN.test(domain) ? domain : "invalid";
 }
 
-/**
- * Generates a random 16-hex-character correlation id for one inbound message.
- * Derived from no message content, so it is unique even when Message-ID is missing.
- */
+/** Generates a random 16-hex correlation ID independent of message content and Message-ID. */
 export function createEmailRef(): string {
   return crypto.randomUUID().replaceAll("-", "").slice(0, EMAIL_REF_HEX_LENGTH);
 }
 
-/**
- * Returns the Worker-assigned emailRef from the internal header when well-formed,
- * otherwise a freshly generated one (never a shared constant).
- * @param headers - Inbound message headers as routed by the Worker
- */
+/** Reuses the Worker's well-formed emailRef, or generates a fresh one. */
 export function getEmailRefFromHeaders(headers: Headers): string {
   const value = headers.get(EMAIL_REF_HEADER)?.trim().toLowerCase() ?? "";
 

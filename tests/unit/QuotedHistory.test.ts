@@ -188,6 +188,15 @@ describe("sanitizeQuotedHtml", () => {
     expect(removedNodes).toBe(7);
   });
 
+  it("preserves hyphenated Outlook formatting properties", () => {
+    expect(sanitizeQuotedHtml("<b style='border-left-style:solid;font-weight:bold'>x</b>")).toEqual(
+      {
+        html: '<b style="border-left-style:solid;font-weight:bold">x</b>',
+        removedNodes: 0,
+      }
+    );
+  });
+
   it("scans long CSS values in linear time", () => {
     const longValue = "a".repeat(1_000_000);
     const started = performance.now();
