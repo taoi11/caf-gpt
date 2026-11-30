@@ -51,7 +51,9 @@ describe("inbound email logging contract", () => {
         shouldRespond: false,
         content: "",
       });
-      await instance.onEmail(createAgentEmail({}));
+      await instance.onEmail(
+        createAgentEmail({ omitDate: true, headers: { Date: new Date().toUTCString() } })
+      );
 
       return logs;
     });
