@@ -12,6 +12,7 @@ import { getSafeErrorMetadata } from "../../Logger";
 import type { ResearchRequest } from "../../types";
 import { BaseAgent } from "../utils/BaseAgent";
 
+/** Answers leave questions using the leave policy from R2. */
 export class LeaveFooAgent extends BaseAgent {
   async research(request: ResearchRequest): Promise<string> {
     const startTime = Date.now();
@@ -26,14 +27,12 @@ export class LeaveFooAgent extends BaseAgent {
       const leavePolicy = await this.docRetriever.getDocument("leave", "leave_policy_2025.md");
 
       const response = await this.callLangChain({
-        model: this.config.llm.models.leaveFoo.model,
+        ...this.config.llm.models.leaveFoo,
         promptName: "leave_foo_research",
         variables: {
           leave_policy: leavePolicy,
           user_input: request.question,
         },
-        temperature: this.config.llm.models.leaveFoo.temperature,
-        maxOutputTokens: this.config.llm.models.leaveFoo.maxOutputTokens,
       });
 
       this.logger.performance("leave_foo research", startTime, {

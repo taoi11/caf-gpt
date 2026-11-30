@@ -268,6 +268,19 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
     expect(model.doGenerateCalls).toHaveLength(0);
   });
 
+  it("rejects a blank answer despite a successful read", async () => {
+    const model = scriptedModel([readStep("5019-0"), answerStep(" ")]);
+
+    await expect(agentFor(model).research({ question: QUESTION })).rejects.toThrow(
+      "AI SDK returned empty content"
+    );
+    expectLogged("doad_foo tool-reading research failed", {
+      readReason: "empty_answer",
+      successfulReads: 1,
+      steps: 2,
+    });
+  });
+
   it("never logs the question, Ids, titles, document bodies, or model output", async () => {
     const model = scriptedModel([
       readStep("not-a-real-id"),
@@ -288,22 +301,7 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
       expect(logged).not.toContain(content);
     }
   });
-});
-
-describe("ToolReadingAgent step limit (scripted generateText result)", () => {
   it("reports step_limit_reached when generation ends on a tool call without an answer", async () => {
-    DocumentRetriever.clearCache();
-    const mockBucket = new MockR2Bucket();
-    const mockAssets = new MockFetcher();
-    const mockEnv = Object.assign(createMockEnv(), { R2_BUCKET: mockBucket, ASSETS: mockAssets });
-    mockBucket.seed(
-      "doad/index_v2.md",
-      "| Id | Title | File |\n|---|---|---|\n| 5019-0 | T | 5019-0.md |"
-    );
-    mockBucket.seed("doad/5019-0.md", "Body");
-    mockAssets.setPrompt("doad_foo_tool_reader", "Table: {doad_table}\nQuery: {user_input}");
-    const loggerError = vi.spyOn(Logger.getInstance(), "error");
-
     const toolCallStep = { content: [{ type: "tool-call" }, { type: "tool-result" }] };
     const scriptedGenerate = vi.fn();
     scriptedGenerate.mockImplementationOnce(async (options: ReadFileToolOptions) => {
@@ -319,11 +317,9 @@ describe("ToolReadingAgent step limit (scripted generateText result)", () => {
 
     await expect(agent.research({ question: "q" })).rejects.toThrow("step limit reached");
 
-    const failure = loggerError.mock.calls.find(
-      ([message]) => message === "doad_foo tool-reading research failed"
-    );
-
-    expect(failure?.[1]).toMatchObject({ readReason: "step_limit_reached", steps: 6 });
-    vi.restoreAllMocks();
+    expectLogged("doad_foo tool-reading research failed", {
+      readReason: "step_limit_reached",
+      steps: 6,
+    });
   });
 });
