@@ -90,10 +90,10 @@ export function detectAutoReply(parsedEmail: ParsedEmailData): AutoReplyDetectio
     categories.push("precedence");
   }
 
-  const contentType = headers["content-type"]?.toLowerCase() ?? "";
+  const mediaType = headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
 
-  if (contentType.includes("multipart/report") || contentType.includes("message/delivery-status")) {
-    reasons.push(`Content-Type: ${contentType}`);
+  if (mediaType === "multipart/report" || mediaType === "message/delivery-status") {
+    reasons.push(`Content-Type: ${mediaType}`);
     categories.push("delivery_report");
   }
 

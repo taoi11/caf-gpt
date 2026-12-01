@@ -11,10 +11,15 @@
  * - ToolReadingAgent: Config-driven agent that runs one read_file tool loop and answers from what it read
  */
 
-import { stepCountIs, tool } from "ai";
+import { APICallError, stepCountIs, tool } from "ai";
 import { z } from "zod";
 import type { AppConfig } from "../../config";
-import { AgentValidationError, BaseAppError, StorageValidationError } from "../../errors";
+import {
+  AgentTimeoutError,
+  AgentValidationError,
+  BaseAppError,
+  StorageValidationError,
+} from "../../errors";
 import {
   getAiUpstreamCode,
   type ToolReadDiagnostics,
@@ -27,6 +32,8 @@ import {
   BaseAgent,
   type BaseAgentDependencies,
   createProviderOptions,
+  getProviderError,
+  isModelTimeout,
   stopOnToolError as stopOnReadToolError,
 } from "./BaseAgent";
 import { parseManifestIndex } from "./ManifestParser";
@@ -136,7 +143,11 @@ export class ToolReadingAgent extends BaseAgent {
         ...getSafeErrorMetadata(error),
       };
 
-      const aiUpstreamCode = getAiUpstreamCode(error);
+      const providerError = getProviderError(error);
+
+      const aiUpstreamCode = getAiUpstreamCode(
+        APICallError.isInstance(providerError) ? providerError.cause : providerError
+      );
 
       if (aiUpstreamCode !== undefined) {
         Object.assign(failureMetadata, { aiUpstreamCode });
@@ -146,6 +157,13 @@ export class ToolReadingAgent extends BaseAgent {
         `${this.agentConfig.category}_foo tool-reading research failed`,
         failureMetadata
       );
+
+      if (isModelTimeout(error)) {
+        throw new AgentTimeoutError(
+          `${this.agentConfig.policyType} AI call timed out or was aborted`
+        );
+      }
+
       throw error;
     }
   }
@@ -293,6 +311,12 @@ export class ToolReadingAgent extends BaseAgent {
     if (steps.some((step) => step.content.some((part) => part.type === "tool-error"))) {
       // A tool-error without a thrown execute error means the model's tool input was rejected.
       throw fail("tool_input_invalid", `${policyType} read_file input was invalid`);
+    }
+
+    if (result.finishReason === "length") {
+      throw new AgentValidationError(
+        `${policyType} answer was truncated at the output token limit`
+      );
     }
 
     const answer = result.text?.trim() ?? "";

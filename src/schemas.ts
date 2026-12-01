@@ -11,7 +11,7 @@
 import { z } from "zod";
 
 export const MemoryUpdateToolInputSchema = z.object({
-  content: z.string().min(1).describe("The full updated memory narrative"),
+  content: z.string().regex(/\S/).describe("The full updated memory narrative"),
 });
 
-export const MemoryUnchangedToolInputSchema = z.object({});
+export const MemoryUnchangedToolInputSchema = z.strictObject({});

@@ -36,7 +36,10 @@ interface ReadFileToolOptions {
 }
 
 /** Count fields (plus error name) a read log line is expected to carry. */
-type ExpectedLogFields = Partial<ToolReadDiagnostics> & { errorName?: string };
+type ExpectedLogFields = Partial<ToolReadDiagnostics> & {
+  errorName?: string;
+  aiUpstreamCode?: number;
+};
 
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -279,6 +282,31 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
       successfulReads: 1,
       steps: 2,
     });
+  });
+
+  it("rejects a nonblank answer truncated after a successful read", async () => {
+    const answer = answerStep("The answer is subject to the following exception:");
+    answer.finishReason = { unified: "length", raw: "length" };
+    const model = scriptedModel([readStep("5019-0"), answer]);
+
+    await expect(agentFor(model).research({ question: QUESTION })).rejects.toThrow(
+      AgentValidationError
+    );
+  });
+
+  it("logs only the numeric code from a wrapped Workers AI binding failure", async () => {
+    const bindingError = Object.assign(new Error("9999: private outage details"), {
+      name: "InferenceUpstreamError",
+    });
+
+    Object.assign(mockEnv.AI, { run: vi.fn().mockRejectedValue(bindingError) });
+    const agent = new DoadFooAgent(mockEnv, createConfig(mockEnv));
+
+    await expect(agent.research({ question: QUESTION })).rejects.toMatchObject({
+      name: "AI_APICallError",
+    });
+    expectLogged("doad_foo tool-reading research failed", { aiUpstreamCode: 9999 });
+    expect(loggedText()).not.toContain("private outage details");
   });
 
   it("never logs the question, Ids, titles, document bodies, or model output", async () => {

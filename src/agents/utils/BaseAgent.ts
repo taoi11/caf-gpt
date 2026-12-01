@@ -10,10 +10,19 @@
  * - createModel: Routes native Workers AI or OpenAI Responses models through AI Gateway
  * - createProviderOptions: Creates model-specific provider options
  * - stopOnToolError: Stops a generation loop after a tool failure
+ * - getProviderError: Gets the last provider failure when AI SDK retries wrap it
+ * - isModelTimeout: Detects AI SDK and platform abort or timeout errors
  */
 
 import { createOpenAI } from "@ai-sdk/openai";
-import { generateText, type LanguageModel, type StepResult, type ToolSet } from "ai";
+import {
+  APICallError,
+  generateText,
+  type LanguageModel,
+  RetryError,
+  type StepResult,
+  type ToolSet,
+} from "ai";
 import { createWorkersAI } from "workers-ai-provider";
 import { createGatewayFetch } from "workers-ai-provider/gateway";
 import type { AppConfig } from "../../config";
@@ -48,21 +57,15 @@ const CLOUDFLARE_AI_GATEWAY = "caf-gpt";
 const OPENAI_MODEL_PREFIX = "openai/";
 const GPT_56_MODEL_PREFIX = "openai/gpt-5.6-";
 
-const OPENAI_RESPONSES_OPTIONS = {
-  openai: {
-    forceReasoning: true,
-    reasoningEffort: "high",
-    store: false,
-  },
-} as const satisfies ModelProviderOptions;
-
 /** Creates model-specific reasoning and storage options for AI SDK calls. */
 export function createProviderOptions(model: string): ModelProviderOptions | undefined {
   if (model === "@cf/zai-org/glm-5.3" || model === "@cf/zai-org/glm-5.3-flash") {
     return { "workers-ai": { reasoning_effort: "high" } };
   }
 
-  return model.startsWith(GPT_56_MODEL_PREFIX) ? OPENAI_RESPONSES_OPTIONS : undefined;
+  return model.startsWith(GPT_56_MODEL_PREFIX)
+    ? { openai: { forceReasoning: true, reasoningEffort: "high", store: false } }
+    : undefined;
 }
 
 /** Routes native Workers AI models through the binding, retaining Responses for other models. */
@@ -100,6 +103,35 @@ export function stopOnToolError<Tools extends ToolSet>({
   steps: Array<StepResult<Tools>>;
 }): boolean {
   return steps.at(-1)?.content.some((part) => part.type === "tool-error") ?? false;
+}
+
+/** Gets the underlying provider failure after the AI SDK's retry handling. */
+export function getProviderError<Thrown>(error: Thrown): Error | DOMException | undefined {
+  const failure = RetryError.isInstance(error) ? error.lastError : error;
+
+  if (
+    APICallError.isInstance(failure) ||
+    failure instanceof Error ||
+    failure instanceof DOMException
+  ) {
+    return failure;
+  }
+}
+
+/** Recognizes SDK/platform cancellation names and upstream HTTP timeout statuses. */
+export function isModelTimeout<Thrown>(error: Thrown): boolean {
+  const failure = getProviderError(error);
+  const apiError = APICallError.isInstance(failure) ? failure : undefined;
+
+  if (apiError?.statusCode === 408 || apiError?.statusCode === 504) return true;
+
+  return [failure, apiError?.cause].some(
+    (candidate) =>
+      (candidate instanceof Error || candidate instanceof DOMException) &&
+      (candidate.name === "TimeoutError" ||
+        candidate.name === "AbortError" ||
+        candidate.name === "ResponseAborted")
+  );
 }
 
 /** Shares model, prompt and document access among the agents. */
@@ -154,6 +186,10 @@ export abstract class BaseAgent {
 
       const result = await this.dependencies.generateText(generationOptions);
 
+      if (result.finishReason === "length") {
+        throw new AgentValidationError("AI SDK truncated the answer at the output token limit");
+      }
+
       if (!result.text || result.text.trim().length === 0) {
         throw new AgentValidationError("AI SDK returned empty content");
       }
@@ -171,8 +207,8 @@ export abstract class BaseAgent {
 
       const errorMessage = error instanceof Error ? error.message : String(error);
 
-      if (errorMessage.includes("timeout") || errorMessage.includes("timed out")) {
-        throw new AgentTimeoutError(`AI SDK call timed out: ${errorMessage}`);
+      if (isModelTimeout(error) || /timeout|timed out/i.test(errorMessage)) {
+        throw new AgentTimeoutError("AI SDK call timed out or was aborted");
       }
 
       throw new AgentAPIError(`AI SDK call failed: ${errorMessage}`);

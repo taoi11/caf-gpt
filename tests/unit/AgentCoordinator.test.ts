@@ -14,6 +14,7 @@ import { APICallError, generateText } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockEnv } from "../mocks";
+import { MockFetcher, MockR2Bucket } from "../mocks/cloudflare";
 
 import { AgentCoordinator, toPrimeFooToolError } from "../../src/agents/AgentCoordinator";
 import {
@@ -173,6 +174,49 @@ describe("Prime Foo tool error mapping", () => {
     expect(toPrimeFooToolError("not an error")).toBeInstanceOf(AgentValidationError);
   });
 
+  it("maps a real provider-wrapped outage from indexed research to AgentAPIError", async () => {
+    const assets = new MockFetcher();
+    assets.setPrompt("doad_foo_tool_reader", "Use the index: {doad_table}");
+    const bucket = new MockR2Bucket();
+    bucket.seed("doad/index_v2.md", "| 101 | Policy | first.md |");
+    const env = Object.assign(createMockEnv(), { ASSETS: assets, R2_BUCKET: bucket });
+
+    const bindingError = Object.assign(new Error("9999: fixture outage"), {
+      name: "InferenceUpstreamError",
+    });
+
+    const run = vi
+      .fn()
+      .mockResolvedValueOnce({
+        choices: [
+          {
+            finish_reason: "tool_calls",
+            message: {
+              role: "assistant",
+              content: "",
+              tool_calls: [
+                {
+                  id: "research-1",
+                  type: "function",
+                  function: {
+                    name: "batch_research",
+                    arguments: JSON.stringify({ doad_queries: ["Which policy?"] }),
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      })
+      .mockRejectedValue(bindingError);
+
+    Object.assign(env.AI, { run });
+    const coordinator = await AgentCoordinator.create(env, createConfig(env));
+
+    await expect(coordinator.processWithPrimeFoo("Research policy")).rejects.toThrow(AgentAPIError);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+
   it("rethrows the tool's own StorageError instead of a generic validation error", async () => {
     const storage = new StorageNotFoundError("Document not found");
     mockGenerateText.mockResolvedValueOnce({
@@ -236,20 +280,40 @@ describe("Prime Foo fail-loudly on tool errors", () => {
   };
 
   /** One model step that asks for batch_research with a DOAD question. */
-  function researchStep() {
+  function researchStep(queries = ["What does the DOAD say?"]) {
     return {
       content: [
         {
           type: "tool-call" as const,
           toolCallId: `call-${crypto.randomUUID()}`,
           toolName: "batch_research",
-          input: JSON.stringify({ doad_queries: ["What does the DOAD say?"] }),
+          input: JSON.stringify({ doad_queries: queries }),
         },
       ],
       finishReason: { unified: "tool-calls" as const, raw: undefined },
       usage,
       warnings: [],
     };
+  }
+
+  /** One terminal model step, with the selected text and SDK finish reason. */
+  function answerStep(text: string, unified: "stop" | "length" | "content-filter" = "stop") {
+    return {
+      content: [{ type: "text" as const, text }],
+      finishReason: { unified, raw: undefined },
+      usage,
+      warnings: [],
+    };
+  }
+
+  /** Replays steps from the first element; an unplanned continuation fails. */
+  function scriptedModel(...steps: Awaited<ReturnType<MockLanguageModelV3["doGenerate"]>>[]) {
+    const doGenerate = vi.fn<MockLanguageModelV3["doGenerate"]>();
+    doGenerate.mockRejectedValue(new Error("Unexpected model continuation"));
+
+    for (const step of steps) doGenerate.mockResolvedValueOnce(step);
+
+    return new MockLanguageModelV3({ doGenerate });
   }
 
   /** Model that always asks for batch_research, so any re-call would show as an extra step. */
@@ -271,39 +335,119 @@ describe("Prime Foo fail-loudly on tool errors", () => {
     research.mockRestore();
   });
 
-  it("stops at three successful tool calls if the model keeps requesting research", async () => {
+  it("fails loudly if a model keeps requesting tools instead of completing an answer", async () => {
     const model = alwaysResearchModel();
     const research = vi.spyOn(DoadFooAgent.prototype, "research").mockResolvedValue("DOAD answer");
-    const warn = vi.spyOn(Logger.getInstance(), "warn");
     const coordinator = await makeCoordinator(model);
 
-    await expect(coordinator.processWithPrimeFoo("safe context")).resolves.toEqual({
+    await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toThrow(
+      AgentValidationError
+    );
+    expect(model.doGenerateCalls).toHaveLength(4);
+    expect(model.doGenerateCalls[3]?.toolChoice).toEqual({ type: "none" });
+    expect(research).toHaveBeenCalledTimes(3);
+  });
+
+  it("shares the three-call budget between parallel research and feedback tools", async () => {
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => ({
+        ...researchStep(),
+        content: [
+          ...researchStep().content,
+          ...researchStep().content,
+          ...researchStep().content.map((call) => ({
+            ...call,
+            toolName: "generate_feedback_note",
+            input: JSON.stringify({ rank: "cpl", context: "Project work" }),
+          })),
+          ...researchStep().content,
+        ],
+      }),
+    });
+
+    const research = vi.spyOn(DoadFooAgent.prototype, "research").mockResolvedValue("DOAD answer");
+    const feedback = vi.spyOn(PaceFooAgent.prototype, "generateNote").mockResolvedValue("Note");
+    const coordinator = await makeCoordinator(model);
+
+    await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toThrow(
+      "tool call limit exceeded"
+    );
+    expect(research.mock.calls.length + feedback.mock.calls.length).toBe(3);
+    expect(model.doGenerateCalls).toHaveLength(1);
+  });
+
+  it("lets the model finish with all three tool results after spending its budget", async () => {
+    const model = scriptedModel(
+      researchStep(),
+      researchStep(),
+      researchStep(),
+      answerStep("Final answer")
+    );
+
+    const research = vi.spyOn(DoadFooAgent.prototype, "research").mockResolvedValue("DOAD answer");
+    const coordinator = await makeCoordinator(model);
+
+    await expect(coordinator.processWithPrimeFoo("safe context")).resolves.toMatchObject({
+      content: expect.stringContaining("Final answer"),
+      shouldRespond: true,
+    });
+    expect(model.doGenerateCalls[3]?.toolChoice).toEqual({ type: "none" });
+    expect(research).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects a batch with a blank question before starting valid sibling work", async () => {
+    const model = scriptedModel(researchStep(["Which policy?", " \n "]));
+
+    const research = vi.spyOn(DoadFooAgent.prototype, "research").mockResolvedValue("DOAD answer");
+    const coordinator = await makeCoordinator(model);
+
+    await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toThrow(
+      AgentValidationError
+    );
+    expect(research).not.toHaveBeenCalled();
+  });
+
+  it("does not confuse a blank stop after research with a deliberate no-reply", async () => {
+    const model = scriptedModel(researchStep(), answerStep(""));
+    vi.spyOn(DoadFooAgent.prototype, "research").mockResolvedValue("DOAD answer");
+    const coordinator = await makeCoordinator(model);
+
+    await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toThrow(
+      AgentValidationError
+    );
+  });
+
+  it("keeps a clean no-text stop with no tools as a deliberate no-reply", async () => {
+    const model = scriptedModel(answerStep(""));
+    const coordinator = await makeCoordinator(model);
+
+    await expect(coordinator.processWithPrimeFoo("irrelevant email")).resolves.toEqual({
       content: "",
       shouldRespond: false,
     });
-    expect(model.doGenerateCalls).toHaveLength(3);
-    expect(research).toHaveBeenCalledTimes(3);
-    expect(warn).toHaveBeenCalledWith("Circuit breaker: tool call limit reached", {
-      stepNumber: 3,
-      maxSteps: 3,
-    });
+  });
+
+  it.each([
+    "length",
+    "content-filter",
+  ] as const)("rejects an incomplete result when the SDK reports %s", async (reason) => {
+    const text = reason === "length" ? "With one important exception:" : "";
+    const model = scriptedModel(answerStep(text, reason));
+    const coordinator = await makeCoordinator(model);
+
+    await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toThrow(
+      AgentValidationError
+    );
   });
 
   it("still continues to the answer step after a successful tool call", async () => {
-    const answerStep = {
-      content: [{ type: "text" as const, text: "Here is the answer." }],
-      finishReason: { unified: "stop" as const, raw: undefined },
-      usage,
-      warnings: [],
-    };
-
     let modelCalls = 0;
 
     const model = new MockLanguageModelV3({
       doGenerate: async () => {
         modelCalls += 1;
 
-        return modelCalls === 1 ? researchStep() : answerStep;
+        return modelCalls === 1 ? researchStep() : answerStep("Here is the answer.");
       },
     });
 

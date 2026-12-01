@@ -743,10 +743,8 @@ ${parsedEmail.body}`;
     if (!messageId || !isValidMessageId(messageId)) return {};
 
     const inboundReferences = parseMessageIdList(parsedEmail.references);
-
-    const priorIds = inboundReferences.length
-      ? inboundReferences
-      : parseMessageIdList(parsedEmail.inReplyTo);
+    const fallbackIds = inboundReferences.length ? [] : parseMessageIdList(parsedEmail.inReplyTo);
+    const priorIds = fallbackIds.length === 1 ? fallbackIds : inboundReferences;
 
     const chain = [...new Set(priorIds.filter((id) => id !== messageId)), messageId];
 

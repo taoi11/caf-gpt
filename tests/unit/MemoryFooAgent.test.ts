@@ -211,6 +211,39 @@ describe("MemoryFooAgent", () => {
     expect(run).toHaveBeenCalledOnce();
   });
 
+  it("rejects a valid memory update mixed with an unsupported tool in the same SDK step", async () => {
+    const valid = toolCallResult("update_memory", { content: "New narrative" }, "update");
+    const unknown = toolCallResult("unregistered_memory_tool", {}, "unknown");
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => ({ ...valid, content: [...valid.content, ...unknown.content] }),
+    });
+
+    const realAgent = createRealLoopAgent(mockEnv, model);
+
+    await expect(
+      realAgent.updateMemory("Original narrative", "Question", "Answer")
+    ).rejects.toThrow("unsupported tool");
+    expect(model.doGenerateCalls).toHaveLength(1);
+  });
+
+  it.each([
+    ["update_memory", { content: " \n\t " }, MemoryUpdateToolInputSchema],
+    ["leave_memory_unchanged", { content: "New narrative" }, MemoryUnchangedToolInputSchema],
+  ])("rejects invalid %s input at the schema and never returns a decision", async (name, input, schema) => {
+    expect(schema.safeParse(input).success).toBe(false);
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => toolCallResult(name, input, crypto.randomUUID()),
+    });
+
+    const realAgent = createRealLoopAgent(mockEnv, model);
+
+    await expect(
+      realAgent.updateMemory("Original narrative", "Question", "Answer")
+    ).rejects.toThrow("did not complete a recognized memory tool");
+  });
+
   it("rejects oversize then valid memory tool calls in one real SDK step", async () => {
     const first = toolCallResult("update_memory", { content: "x".repeat(8001) }, "oversize");
     const second = toolCallResult("leave_memory_unchanged", {}, "unchanged");
