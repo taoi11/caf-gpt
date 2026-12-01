@@ -40,7 +40,7 @@ Emails are processed through **Cloudflare Email Workers**:
 3. **Sender Routing**: Every accepted message routes directly to the `UserAgent` keyed by its normalized SMTP envelope sender; inbound agent-routing headers are ignored.
 4. **Parsing**: `UserAgent` reads and parses the MIME message with `postal-mime` into `ParsedEmailData`.
 5. **Agent Processing**: `UserAgent` routes parsed email context to `AgentCoordinator.processWithPrimeFoo()`.
-6. **Reply**: Successful responses use the official Agents SDK `sendEmail()` helper with Outlook-style reply-all recipients and validated threading headers. Pre-send processing errors use one generic sender-only `replyToEmail()` response; failures after `sendEmail()` begins do not trigger a conflicting fallback reply.
+6. **Reply**: Successful responses use the official Agents SDK `sendEmail()` helper with Outlook-style reply-all recipients and validated threading headers. Pre-send processing errors use one generic sender-only structured `sendEmail()` response; failures after the normal reply attempt begins do not trigger a conflicting fallback reply.
 
 ### AI SDK Tool-Calling Workflow
 
@@ -51,8 +51,8 @@ Emails are processed through **Cloudflare Email Workers**:
   - Research sub-agents are `LeaveFooAgent`, `DoadFooAgent`, and `QroFooAgent`.
   - Each domain accepts up to 3 non-blank questions per `batch_research` call; schema validation rejects a bad input before dispatch.
   - `DoadFooAgent` and `QroFooAgent` extend `ToolReadingAgent` and use one bounded `generateText()` tool loop (GLM-5.3 Flash) to select and read indexed documents. The full `| Id | Title | File |` index is in the prompt (`{doad_table}` / `{qro_index}`), and the model calls `read_file({ file })` with an exact Id from it.
-  - Their `read_file` tool allows at most 5 attempts, 3 successful reads, and 2 correctable bad calls, within `stopWhen: [stepCountIs(6), stopOnReadToolError]`. Successful-read slots are reserved before asynchronous loads so concurrent tool execution cannot exceed the cap. A bad call (Id not in the index, or past the read cap) returns an error result to the model so it can correct itself; the 3rd bad call, a 6th attempt, or any tool failure throws and ends the loop at that step.
-  - There is no fallback: zero successful reads, an empty or token-truncated answer, rejected tool input, or ending on a tool call at the step limit fails loudly to the error-reply boundary. Typed app errors from a read (for example `StorageNotFoundError`) pass through unchanged; anything else becomes `AgentValidationError`. An index with zero usable rows fails with `StorageValidationError`.
+  - `read_file` allows at most 5 attempts and 3 successful reads. Successful-read slots are reserved before async loads. The model finishes with `submit_answer({ answer, sources })`, where the answer must be non-blank and every source in the non-empty list must be an exact Id successfully read in that run. Only the answer text goes to Prime Foo; its human-readable citations remain intact.
+  - The loop stops at 6 steps, an accepted submission, or a fatal tool error. Both tools share 2 correctable bad calls. A 3rd bad call, a 6th read attempt, a fatal tool failure, a truncated answer, or a run without an accepted submission fails to the error-reply boundary. Typed app errors from a read (for example `StorageNotFoundError`) pass through unchanged; other tool failures become `AgentValidationError`. An index with zero usable rows fails with `StorageValidationError`.
   - Logs carry counts only, through `toLoggableToolReadDiagnostics` in `LogRedaction.ts`: `readReason` (a fixed code from `TOOL_READ_REASONS`), `totalCalls`, `successfulReads`, `badCalls`, `steps`, `indexRows`, `skippedRows`, plus `questionLength` and, for Workers AI binding errors, the numeric `aiUpstreamCode`. Never the question, Ids, titles, bodies, prompts, or model output.
   - Prime Foo passes a tool's own app error through to the error reply (for example a `StorageError` gets the storage template); API failures (including wrapped Workers AI binding errors) become `AgentAPIError`, timeouts or aborts become `AgentTimeoutError`, and other tool failures become `AgentValidationError`.
   - DOAD and QR&O identifiers come from shared `| Id | Title | File |` manifest tables on R2 (`doad/index_v2.md`, `qro/index_v2.md`), parsed by `parseManifestTable` / `parseManifestRows` in `src/agents/utils/ManifestParser.ts`; it rejects absolute paths, dot or empty segments, backslashes, traversal, and non-`.md` files.
@@ -67,7 +67,7 @@ Emails are processed through **Cloudflare Email Workers**:
 AI SDK tool inputs are validated with Zod schemas:
 
 - Prime Foo defines its tool input schemas inline in `AgentCoordinator`.
-- `ToolReadingAgent` defines the `read_file` input schema inline and validates file values against the domain index allowlist before loading R2.
+- `ToolReadingAgent` defines both tool schemas inline, checks read IDs against the index before loading R2, and checks submitted source IDs against the successful reads.
 - `MemoryFooAgent` requires one supported decision from `generateText()`: `MemoryUpdateToolInputSchema` requires a non-blank narrative and `MemoryUnchangedToolInputSchema` rejects unexpected keys. An unsupported tool in any step invalidates the entire decision.
 - AI SDK validates tool inputs before execution; agents additionally validate recognized tool names and domain-specific values.
 
@@ -98,7 +98,7 @@ The codebase uses **Vercel AI SDK** (`ai` + `workers-ai-provider`) with native W
 
 - Simple text agents use `callLangChain()`; tool-backed agents call AI SDK `generateText()` directly.
 - **Prompt templating**: Uses `PromptManager` with `{variable}` syntax for template rendering
-- **Tool validation**: Uses Zod input schemas for Prime Foo, memory, and `read_file` tool calls
+- **Tool validation**: Uses Zod input schemas for Prime Foo, memory, and indexed research tool calls
 - **Tool calling**: Prime Foo, Memory Foo, and indexed policy agents use AI SDK `generateText()` tools
 - **AI Gateway**: Routes native models through `createWorkersAI` with the `AI` Worker binding and gateway `caf-gpt`; the OpenAI Responses route uses `workers-ai-provider/gateway`. No Cloudflare REST API token is used.
 - **Models**: `@cf/zai-org/glm-5.3` (orchestrator), `@cf/zai-org/glm-5.3-flash` (specialists); both use temperature 0 and explicit `reasoning_effort: "high"`.
@@ -121,7 +121,7 @@ For agents that answer from indexed documents (like `DoadFooAgent` and `QroFooAg
 2. Configure its category, model key, prompt name, `indexVariableName`, and `readLimits`.
 3. Implement `getIndexContent()` (or set `indexFile`) and `formatDocumentTag()`.
 4. Rely on `parseManifestIndex` / `parseManifestRows` / `parseManifestTable` for the shared `| Id | Title | File |` allowlist; identifiers are validated before any R2 read, and skipped rows are counted.
-5. Add one tool-reader prompt such as `public/prompts/doad_foo_tool_reader.md` or `public/prompts/qro_foo_tool_reader.md`. The model chooses files, calls the bounded `read_file` tool, and answers in the same `generateText()` run.
+5. Add one tool-reader prompt such as `public/prompts/doad_foo_tool_reader.md` or `public/prompts/qro_foo_tool_reader.md`. The model chooses files, reads them with `read_file`, and calls `submit_answer` in the same `generateText()` run.
 6. Add model config in `src/config.ts`.
 
 The current policy prompt assets are `doad_foo_tool_reader.md`, `qro_foo_tool_reader.md`, and `leave_foo_research.md`. The DOAD and QR&O indexes live on R2, not in `public/prompts/`. There are no separate DOAD or QR&O selector/answer prompts.
@@ -179,11 +179,11 @@ The `EMAIL` `send_email` binding permits only `agent@caf-gpt.com` and `pacenote@
 
 ### Email Replies
 
-- Successful replies use the official Agents SDK `Agent.sendEmail()` helper; generic sender-only error replies use `Agent.replyToEmail()`
+- Successful replies and generic sender-only error replies use the official Agents SDK `Agent.sendEmail()` helper
 - Reply-all uses every valid, unique `Reply-To` mailbox as `To`, falling back to RFC `From` when no valid `Reply-To` mailbox remains
 - Reply-all CCs preserve original RFC `To` then `Cc` order, never include `Bcc`, and remove malformed, duplicate, primary, sender, self, and all CAF-GPT-domain addresses; valid external recipients are retained
 - The combined structured recipient limit is 50; exceeding it fails the successful response rather than truncating recipients
-- Processing failures before `sendEmail()` begins receive one generic plain-text, sender-only `replyToEmail()` response; error-reply failures are logged and swallowed
+- Processing failures before the normal reply attempt begins receive one generic plain-text, sender-only structured `sendEmail()` response; error-reply failures are logged and swallowed
 - Once `sendEmail()` is invoked, any failure is logged and processing stops without a fallback reply
 - Threading headers preserve valid `In-Reply-To` and `References`; malformed error-path threading values are omitted
 - To rebuild or change the quoted history, its learned Sent zone or its sanitizer, follow `.agents/skills/outlook-quoted-reply/SKILL.md`
@@ -194,8 +194,38 @@ The `EMAIL` `send_email` binding permits only `agent@caf-gpt.com` and `pacenote@
 
 ## Important Gotchas
 
-- **Prompts use caching**: `PromptManager` caches loaded prompts (LRU, max 32) only when the asset body is non-blank. Use its methods, don't read files directly.
+- **Prompts use caching**: `PromptManager` caches non-blank prompt assets without eviction; the fixed set of prompt names used by the app bounds the cache. Use its methods, don't read files directly.
 - **Signature appending**: `AgentCoordinator.processWithPrimeFoo()` appends the CAF-GPT signature to Prime Foo replies (includes GitHub link)
+
+## Known limitations (accepted)
+
+- **B02:** Direct address normalization can misread angle brackets inside a quoted display name; parsed mail normally supplies the mailbox separately.
+- **B03:** The address validator can reject the same quoted display-name form when supplied a complete mailbox string directly.
+- **B08:** Reply-all can drop RFC-valid CC mailboxes with quoted local parts that Zod's practical email grammar rejects.
+- **B13:** An empty or prefix-only subject becomes `Re:`, without a trailing space.
+- **B15:** Outlook Thread-Index decoding accepts nonzero unused base64 padding bits; output is still canonical.
+- **B16:** After the far-future FILETIME rollover, some legacy Outlook parents may be classified as current layout, setting the wrong delta bit.
+- **B22:** Quote removal telemetry counts some rejected CSS declarations but not unwrapped elements or discarded descendants.
+- **B25:** A blank quoted `From:` or `Sent:` value can consume the next header as a continuation.
+- **B26:** The quoted-header parser recognizes precomposed `Envoyé`, not its decomposed equivalent.
+- **B28:** Quoted `Sent:` years 0000–0099 follow `Date.UTC`'s 1900-based interpretation.
+- **B30:** A `NaN` send timestamp can yield a `NaN` learned offset; normal send timestamps are finite.
+- **C6:** With parallel bad reads, a later failure can overwrite the diagnostic reason for the first error rethrown.
+- **C9:** Prime Foo is prompted, but not forced at runtime, to reproduce a generated feedback note verbatim.
+- **C13:** The manifest parser can accept pipe-shaped rows inside fenced examples; it scans lines, not Markdown structure.
+- **C16:** An unbound placeholder such as `{constructor}` can resolve an inherited property; current prompt placeholders do not use such names.
+- **C20:** A throwing error metadata accessor can itself fail logging.
+- **C21:** Logger context keys named `message` or `level` can override those emitted fields.
+- **C25:** A superseded R2 read completion does not refresh an already cached entry's recency.
+- **C28:** QR&O result delimiters can collide for different IDs with the same basename; submission checks full index IDs independently.
+- **C29:** A slash in a DOAD ID can produce a malformed XML-style delimiter; there is no XML consumer.
+- **A15:** A linked follow-up can reach Prime Foo before the first turn is written and miss that turn's context.
+- **A22:** Sent-zone lookup can query more than 20 IDs when supplied a longer `In-Reply-To` list.
+- **A24:** A quoted-send-time storage lookup failure falls back to Edmonton without independently reading a saved offset.
+- **A25:** Distinct deliveries with identical memory job payloads can share one pending scheduler job.
+- **A29:** Memory privacy is prompt-only except for the runtime check on modern CAF service numbers in `update_memory`; there is no date check.
+- **A30:** Overlapping memory callbacks can commit a stale narrative over a newer one.
+- **A31:** Memory retains versions by insertion order, not timestamp, so a backward clock step can retain an older timestamp over a newer one.
 
 ## TypeScript Comment Standards
 
