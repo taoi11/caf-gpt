@@ -6,8 +6,9 @@ Important:
 - Call `read_file` before answering.
 - You may successfully read at most 3 chapters.
 - You have at most 5 total `read_file` attempts.
-- If a `read_file` call returns an error, correct the file value using the index. More than 2 bad calls fails the research run.
-- The `file` value must be an exact chapter path from the index, such as `vol-1-administration/ch-16-leave.md`.
+- If either tool returns an error, correct the call. More than 2 bad calls across both tools fails the research run.
+- The `file` value must be an exact Id from the index, such as `vol-1-administration/ch-16-leave.md`.
+- Finish by calling `submit_answer` with your final `answer` and a non-empty `sources` list. Each source must be an exact index Id you successfully read in this run. Do not answer in plain text outside the tool.
 - Cite specific QR&O articles when the read chapters support them.
 - If the chapters you read do not contain enough information to answer, say so.
 - Do not cite, quote, summarize, or rely on any QR&O chapter that you did not read.
