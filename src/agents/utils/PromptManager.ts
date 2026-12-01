@@ -39,10 +39,13 @@ export class PromptManager {
 
       if (assetResponse.ok) {
         const content = await assetResponse.text();
-        this.promptCache.set(promptName, content);
-        this.logger.debug("Loaded prompt from static assets", { promptName });
 
-        return content;
+        if (content.trim()) {
+          this.promptCache.set(promptName, content);
+          this.logger.debug("Loaded prompt from static assets", { promptName });
+
+          return content;
+        }
       }
     } catch (error) {
       this.logger.warn("Failed to load prompt from static assets", {

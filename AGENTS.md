@@ -49,17 +49,17 @@ Emails are processed through **Cloudflare Email Workers**:
 - Prime Foo calls `generateText()` with tools defined inline in `src/agents/AgentCoordinator.ts`.
 - `batch_research` accepts leave, DOAD, and QR&O query arrays, then runs the requested sub-agent research calls concurrently.
   - Research sub-agents are `LeaveFooAgent`, `DoadFooAgent`, and `QroFooAgent`.
-  - Each domain accepts up to 3 questions per `batch_research` call.
+  - Each domain accepts up to 3 non-blank questions per `batch_research` call; schema validation rejects a bad input before dispatch.
   - `DoadFooAgent` and `QroFooAgent` extend `ToolReadingAgent` and use one bounded `generateText()` tool loop (GLM-5.3 Flash) to select and read indexed documents. The full `| Id | Title | File |` index is in the prompt (`{doad_table}` / `{qro_index}`), and the model calls `read_file({ file })` with an exact Id from it.
   - Their `read_file` tool allows at most 5 attempts, 3 successful reads, and 2 correctable bad calls, within `stopWhen: [stepCountIs(6), stopOnReadToolError]`. Successful-read slots are reserved before asynchronous loads so concurrent tool execution cannot exceed the cap. A bad call (Id not in the index, or past the read cap) returns an error result to the model so it can correct itself; the 3rd bad call, a 6th attempt, or any tool failure throws and ends the loop at that step.
-  - There is no fallback: zero successful reads, an empty answer, rejected tool input, or ending on a tool call at the step limit fails loudly to the error-reply boundary. Typed app errors from a read (for example `StorageNotFoundError`) pass through unchanged; anything else becomes `AgentValidationError`. An index with zero usable rows fails with `StorageValidationError`.
+  - There is no fallback: zero successful reads, an empty or token-truncated answer, rejected tool input, or ending on a tool call at the step limit fails loudly to the error-reply boundary. Typed app errors from a read (for example `StorageNotFoundError`) pass through unchanged; anything else becomes `AgentValidationError`. An index with zero usable rows fails with `StorageValidationError`.
   - Logs carry counts only, through `toLoggableToolReadDiagnostics` in `LogRedaction.ts`: `readReason` (a fixed code from `TOOL_READ_REASONS`), `totalCalls`, `successfulReads`, `badCalls`, `steps`, `indexRows`, `skippedRows`, plus `questionLength` and, for Workers AI binding errors, the numeric `aiUpstreamCode`. Never the question, Ids, titles, bodies, prompts, or model output.
-  - Prime Foo passes a tool's own app error through to the error reply (for example a `StorageError` gets the storage template); Workers AI binding errors become `AgentAPIError`; anything else stays `AgentValidationError`.
+  - Prime Foo passes a tool's own app error through to the error reply (for example a `StorageError` gets the storage template); API failures (including wrapped Workers AI binding errors) become `AgentAPIError`, timeouts or aborts become `AgentTimeoutError`, and other tool failures become `AgentValidationError`.
   - DOAD and QR&O identifiers come from shared `| Id | Title | File |` manifest tables on R2 (`doad/index_v2.md`, `qro/index_v2.md`), parsed by `parseManifestTable` / `parseManifestRows` in `src/agents/utils/ManifestParser.ts`; it rejects absolute paths, dot or empty segments, backslashes, traversal, and non-`.md` files.
 - `generate_feedback_note` delegates to `PaceFooAgent.generateNote(rank, context)`.
   - PaceFooAgent loads competencies from R2 (`paceNote/{rank}.md`) and generates feedback.
   - Rank files: `cpl.md`, `mcpl.md`, `sgt.md`, `wo.md`.
-- **Circuit breaker**: `stopWhen: [stepCountIs(3), stopOnToolError]` limits the Prime Foo tool loop to 3 model steps and ends it right after the first step with a failed tool call, so a `batch_research` failure is never re-called (each re-call redid every sub-agent) and reaches the error-reply boundary once.
+- **Circuit breaker**: Prime Foo reserves at most 3 tool calls per email across both tools, including calls made in parallel during the same model step. `prepareStep` sets `toolChoice: "none"` once the budget is used, and `stopWhen: [stepCountIs(4), stopOnToolError]` bounds the loop and stops after the first failed tool step without retrying it. A run that ends on a tool call, truncates its answer, or returns blank text after tool work fails to the error-reply boundary; a clean, tool-free stop without text still deliberately declines to send a reply.
 - `MemoryFooAgent` runs from `UserAgent` around the main response path to update user memory after successful replies.
 
 ### Tool Input Validation with Zod
@@ -68,7 +68,7 @@ AI SDK tool inputs are validated with Zod schemas:
 
 - Prime Foo defines its tool input schemas inline in `AgentCoordinator`.
 - `ToolReadingAgent` defines the `read_file` input schema inline and validates file values against the domain index allowlist before loading R2.
-- `MemoryFooAgent` uses `MemoryUpdateToolInputSchema` and `MemoryUnchangedToolInputSchema` from `src/schemas.ts` with a required `generateText()` tool call.
+- `MemoryFooAgent` requires one supported decision from `generateText()`: `MemoryUpdateToolInputSchema` requires a non-blank narrative and `MemoryUnchangedToolInputSchema` rejects unexpected keys. An unsupported tool in any step invalidates the entire decision.
 - AI SDK validates tool inputs before execution; agents additionally validate recognized tool names and domain-specific values.
 
 ### Strict Failure Mode (No Degraded State Within Logic Modules)
@@ -194,7 +194,7 @@ The `EMAIL` `send_email` binding permits only `agent@caf-gpt.com` and `pacenote@
 
 ## Important Gotchas
 
-- **Prompts use caching**: `PromptManager` caches loaded prompts (LRU, max 32) - use its methods, don't read files directly
+- **Prompts use caching**: `PromptManager` caches loaded prompts (LRU, max 32) only when the asset body is non-blank. Use its methods, don't read files directly.
 - **Signature appending**: `AgentCoordinator.processWithPrimeFoo()` appends the CAF-GPT signature to Prime Foo replies (includes GitHub link)
 
 ## TypeScript Comment Standards

@@ -10,6 +10,8 @@
  */
 
 import { createOpenAI as createRealOpenAI } from "@ai-sdk/openai";
+import { APICallError, RetryError } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createGatewayFetch as createRealGatewayFetch } from "workers-ai-provider/gateway";
 import { createMockEnv } from "../mocks";
@@ -17,7 +19,7 @@ import { createMockEnv } from "../mocks";
 import { BaseAgent, createModel, createProviderOptions } from "../../src/agents/utils/BaseAgent";
 import { PromptManager } from "../../src/agents/utils/PromptManager";
 import { createConfig } from "../../src/config";
-import { AgentValidationError } from "../../src/errors";
+import { AgentTimeoutError, AgentValidationError } from "../../src/errors";
 import { Logger } from "../../src/Logger";
 
 const mockCreateGatewayFetch = vi.fn<typeof createRealGatewayFetch>();
@@ -57,6 +59,15 @@ describe("BaseAgent OpenAI Responses routing", () => {
 
     expect(createProviderOptions("openai/gpt-5.6-terra")).toEqual(expected);
     expect(createProviderOptions("openai/gpt-5.6-luna")).toEqual(expected);
+  });
+
+  it("does not share mutable GPT-5.6 provider options across calls", () => {
+    const openai = createProviderOptions("openai/gpt-5.6-terra")?.openai;
+
+    if (!openai) throw new Error("Expected OpenAI provider options");
+
+    openai.store = true;
+    expect(createProviderOptions("openai/gpt-5.6-luna")?.openai.store).toBe(false);
   });
 
   it("does not attach GPT-5.6 options to unrelated models", () => {
@@ -168,6 +179,80 @@ describe("BaseAgent OpenAI Responses routing", () => {
 
     await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentValidationError);
     expect(mockGenerateText.mock.lastCall?.[0]).not.toHaveProperty("providerOptions");
+  });
+
+  it("rejects nonblank text truncated at the output token limit", async () => {
+    mockGenerateText.mockResolvedValueOnce({ text: "With one exception:", finishReason: "length" });
+    const env = createMockEnv();
+    vi.spyOn(env.ASSETS, "fetch").mockResolvedValueOnce(new Response("Test instructions"));
+
+    const agent = new TestBaseAgent(env, createConfig(env), {
+      createModel: () => testModel,
+      generateText: mockGenerateText,
+    });
+
+    await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentValidationError);
+  });
+
+  it.each([
+    "TimeoutError",
+    "AbortError",
+    "ResponseAborted",
+  ])("maps a platform %s from the real SDK to AgentTimeoutError", async (name) => {
+    const env = createMockEnv();
+    vi.spyOn(env.ASSETS, "fetch").mockResolvedValueOnce(new Response("Test instructions"));
+
+    const model = new MockLanguageModelV3({
+      doGenerate: vi.fn().mockRejectedValue(new DOMException("Generation stopped", name)),
+    });
+
+    const agent = new TestBaseAgent(env, createConfig(env), { createModel: () => model });
+
+    await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentTimeoutError);
+  });
+
+  it("recognizes an upstream timeout status after SDK retries", async () => {
+    const timeout = new APICallError({
+      message: "Gateway response failed",
+      requestBodyValues: {},
+      url: "https://gateway.example",
+      statusCode: 504,
+    });
+
+    mockGenerateText.mockRejectedValueOnce(
+      new RetryError({
+        message: "Retries exhausted",
+        reason: "maxRetriesExceeded",
+        errors: [timeout],
+      })
+    );
+    const env = createMockEnv();
+    vi.spyOn(env.ASSETS, "fetch").mockResolvedValueOnce(new Response("Test instructions"));
+
+    const agent = new TestBaseAgent(env, createConfig(env), {
+      createModel: () => testModel,
+      generateText: mockGenerateText,
+    });
+
+    await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentTimeoutError);
+  });
+
+  it.each([
+    "",
+    " \n\t ",
+  ])("rejects and does not cache a 200 prompt with blank body %j", async (body) => {
+    const env = createMockEnv();
+
+    const fetch = vi
+      .spyOn(env.ASSETS, "fetch")
+      .mockResolvedValueOnce(new Response(body))
+      .mockResolvedValueOnce(new Response("Real instructions"));
+
+    const prompts = new PromptManager(env.ASSETS);
+
+    await expect(prompts.getPrompt("test_prompt")).rejects.toThrow("not found");
+    await expect(prompts.getPrompt("test_prompt")).resolves.toBe("Real instructions");
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it("fails without generation when the prompt asset cannot be loaded", async () => {
