@@ -4,7 +4,7 @@
  * Native Workers AI transport regression coverage using the real AI SDK and provider.
  *
  * Top-level declarations:
- * - configuredModels: Default agent models whose routing is verified at the binding boundary
+ * - configuredModels: Default Workers AI agent models whose routing is verified at the binding boundary
  * - native Workers AI suite: Checks explicit reasoning, tools, and stateless continuations
  */
 
@@ -15,7 +15,9 @@ import { createModel, createProviderOptions } from "../../src/agents/utils/BaseA
 import { createConfig } from "../../src/config";
 import { createMockEnv } from "../mocks";
 
-const configuredModels = Object.entries(createConfig().llm.models);
+const configuredModels = Object.entries(createConfig().llm.models).filter(([, config]) =>
+  config.model.startsWith("@cf/")
+);
 
 describe("native Workers AI model routing and tool loop", () => {
   it.each(
@@ -83,9 +85,7 @@ describe("native Workers AI model routing and tool loop", () => {
     expect(run).toHaveBeenCalledTimes(2);
 
     for (const [model, inputs, options] of run.mock.calls) {
-      expect(model).toBe(
-        agent === "primeFoo" ? "@cf/zai-org/glm-5.3" : "@cf/zai-org/glm-5.3-flash"
-      );
+      expect(model).toBe("@cf/zai-org/glm-5.3");
       expect(inputs).toMatchObject({
         reasoning_effort: "high",
         temperature: 0,

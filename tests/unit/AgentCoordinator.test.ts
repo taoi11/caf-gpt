@@ -211,7 +211,10 @@ describe("Prime Foo tool error mapping", () => {
       .mockRejectedValue(bindingError);
 
     Object.assign(env.AI, { run });
-    const coordinator = await AgentCoordinator.create(env, createConfig(env));
+    // Pin Prime Foo to Workers AI so both calls exercise the binding path this test covers.
+    const config = createConfig(env);
+    config.llm.models.primeFoo = { ...config.llm.models.primeFoo, model: "@cf/zai-org/glm-5.3" };
+    const coordinator = await AgentCoordinator.create(env, config);
 
     await expect(coordinator.processWithPrimeFoo("Research policy")).rejects.toThrow(AgentAPIError);
     expect(run).toHaveBeenCalledTimes(2);

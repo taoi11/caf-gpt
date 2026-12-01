@@ -42,15 +42,17 @@ interface EmailConfig {
 }
 
 // Main model config - handles multi-turn conversations, coordination, and tool use.
+// Gemini 4 Neon through OpenRouter, routed by AI Gateway with its stored OpenRouter key.
+// Temperature 1 follows Google's guidance for Gemini 3+ models; lower values can cause looping.
 const ORCHESTRATOR_CONFIG: LLMModelConfig = {
-  model: "@cf/zai-org/glm-5.3",
-  temperature: 0,
+  model: "openrouter/google/gemini-4-neon",
+  temperature: 1,
   maxOutputTokens: 16384,
 };
 
-// Small model config - focused document Q&A, selection, and generation.
+// Specialist config - focused document Q&A, selection, and generation.
 const SPECIALIST_CONFIG: LLMModelConfig = {
-  model: "@cf/zai-org/glm-5.3-flash",
+  model: "@cf/zai-org/glm-5.3",
   temperature: 0,
   maxOutputTokens: 16384,
 };
