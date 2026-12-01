@@ -339,6 +339,13 @@ describe("UserAgent email processing", () => {
       "<parent@forces.gc.ca> <fallback-current@forces.gc.ca>",
     ],
     [
+      "does not inherit multiple In-Reply-To IDs when References is absent",
+      "thread-multiple-parents@forces.gc.ca",
+      { "in-reply-to": "<first@forces.gc.ca> <second@forces.gc.ca>" },
+      "<multiple-parents-current@forces.gc.ca>",
+      "<multiple-parents-current@forces.gc.ca>",
+    ],
+    [
       "prefers References over In-Reply-To",
       "thread-precedence@forces.gc.ca",
       {
@@ -374,7 +381,11 @@ describe("UserAgent email processing", () => {
       "threaded-reply"
     );
 
-    expect(delivered.headers?.References).toBe(expectedReferences);
+    expect(delivered.html).toContain("Response");
+    expect(delivered.headers).toMatchObject({
+      "In-Reply-To": messageId,
+      References: expectedReferences,
+    });
   });
 
   it("keeps exactly 1000 characters of newest References and stops at the first oversized prefix", async () => {
@@ -825,7 +836,7 @@ describe("UserAgent email processing", () => {
         messageId: "<blank-output@forces.gc.ca>",
       });
 
-      mockGenerateText.mockResolvedValueOnce({ text: "", steps: [] });
+      mockGenerateText.mockResolvedValueOnce({ text: "", steps: [], finishReason: "stop" });
       const bindingSend = vi.spyOn(getEmailBinding(instance), "send");
 
       await instance.onEmail(email);
