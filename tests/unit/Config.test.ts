@@ -35,4 +35,19 @@ describe("createConfig", () => {
       "munshi@dhaliwal.info",
     ]);
   });
+
+  it("isolates default model settings across agents and configurations", () => {
+    const first = createConfig();
+    const original = first.llm.models.leaveFoo.model;
+
+    try {
+      first.llm.models.leaveFoo.model = "fixture-model";
+
+      expect(first.llm.models.paceFoo.model).toBe(original);
+      expect(createConfig().llm.models.leaveFoo.model).toBe(original);
+      expect(createConfig().llm.models.primeFoo).not.toBe(first.llm.models.primeFoo);
+    } finally {
+      first.llm.models.leaveFoo.model = original;
+    }
+  });
 });

@@ -70,12 +70,12 @@ export function createConfig(_env?: Env, overrides?: Partial<AppConfig>): AppCon
   };
 
   const defaultModels = {
-    primeFoo: ORCHESTRATOR_CONFIG,
-    leaveFoo: SPECIALIST_CONFIG,
-    paceFoo: SPECIALIST_CONFIG,
-    doadFoo: SPECIALIST_CONFIG,
-    qroFoo: SPECIALIST_CONFIG,
-    memoryFoo: SPECIALIST_CONFIG,
+    primeFoo: { ...ORCHESTRATOR_CONFIG },
+    leaveFoo: { ...SPECIALIST_CONFIG },
+    paceFoo: { ...SPECIALIST_CONFIG },
+    doadFoo: { ...SPECIALIST_CONFIG },
+    qroFoo: { ...SPECIALIST_CONFIG },
+    memoryFoo: { ...SPECIALIST_CONFIG },
   };
 
   return {

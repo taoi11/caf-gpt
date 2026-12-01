@@ -78,8 +78,6 @@ interface MemoryUpdateTask {
   agentReply: string;
 }
 
-type ProcessingError = Error | string;
-
 /** Terminal outcome of one inbound email invocation. */
 type InboundOutcome = "replied" | "skipped" | "error";
 
@@ -244,13 +242,18 @@ export class UserAgent extends Agent<Env, UserAgentState> {
       outcome = "replied";
       outcomeReason = "reply_sent";
     } catch (error) {
+      const failure = this.describeProcessingFailure(error);
       this.logger.error("Email processing failed", {
         ...logContext,
-        ...getSafeErrorMetadata(error),
+        ...failure.metadata,
         sendAttempted,
       });
       outcome = "error";
-      outcomeReason = this.classifyProcessingFailure(error, sendAttempted, config);
+      outcomeReason = !config
+        ? "config_unavailable"
+        : sendAttempted
+          ? "reply_send_failed"
+          : failure.reason;
 
       if (sendAttempted || !config) {
         errorReply = "not_attempted";
@@ -259,7 +262,7 @@ export class UserAgent extends Agent<Env, UserAgentState> {
       }
 
       errorReply = await this.handleProcessingError(
-        error instanceof Error ? error : String(error),
+        failure.replyText,
         parsedEmail,
         config,
         logContext
@@ -277,21 +280,32 @@ export class UserAgent extends Agent<Env, UserAgentState> {
     }
   }
 
-  /** Maps a caught inbound failure to a content-free terminal outcome reason. */
-  private classifyProcessingFailure<ErrorValue>(
-    error: ErrorValue,
-    sendAttempted: boolean,
-    config: AppConfig | undefined
-  ): string {
-    if (!config) return "config_unavailable";
+  /** Describes a caught value without coercing it or letting failed inspection suppress a reply. */
+  private describeProcessingFailure<ErrorValue>(error: ErrorValue) {
+    const fallback = ERROR_RESPONSE_TEMPLATES[ERROR_RESPONSE_TEMPLATES.length - 1];
 
-    if (sendAttempted) return "reply_send_failed";
+    try {
+      const reason =
+        error instanceof QuotedHistoryError
+          ? error.reason
+          : error instanceof EmailValidationError
+            ? "content_validation_failed"
+            : "processing_failed";
 
-    if (error instanceof QuotedHistoryError) return error.reason;
+      const template = ERROR_RESPONSE_TEMPLATES.find((entry) => entry.match(error)) ?? fallback;
 
-    return error instanceof EmailValidationError
-      ? "content_validation_failed"
-      : "processing_failed";
+      return {
+        reason,
+        replyText: template.lines.join("\n"),
+        metadata: getSafeErrorMetadata(error),
+      };
+    } catch {
+      return {
+        reason: "processing_failed",
+        replyText: fallback.lines.join("\n"),
+        metadata: { errorName: "UnknownError" },
+      };
+    }
   }
 
   /** Runs a durable scheduled memory update after a successful email reply. */
@@ -624,6 +638,7 @@ ${parsedEmail.body}`;
       const replyBlock = `\n\n________________________________\nFrom: CAF-GPT\n\n${htmlToText(replyContent) || replyContent.trim()}`;
       recordThreadTurn(
         this.sql.bind(this),
+        this.ctx.storage,
         parsedEmail,
         // Each side gets half the block cap so a long answer cannot push out the inbound email.
         replyBlock.slice(0, THREAD_HISTORY_MAX_CHARS / 2) +
@@ -668,7 +683,7 @@ ${parsedEmail.body}`;
 
   /** Attempts one sender-only structured error reply, swallows every reply failure, and reports the result. */
   private async handleProcessingError(
-    error: ProcessingError,
+    replyText: string,
     parsedEmail: ParsedEmailData,
     config: AppConfig,
     logContext: InboundLogContext
@@ -693,7 +708,7 @@ ${parsedEmail.body}`;
         from: { email: replyFromAddress, name: "CAF-GPT" },
         replyTo: replyFromAddress,
         subject: "Error Processing Email",
-        text: this.getErrorResponseMessage(error),
+        text: replyText,
         inReplyTo: threadingOptions.inReplyTo,
         headers: threadingOptions.headers,
       });
@@ -703,20 +718,11 @@ ${parsedEmail.body}`;
     } catch (replyError) {
       this.logger.error("Failed to send error reply", {
         ...logContext,
-        ...getSafeErrorMetadata(replyError),
+        ...this.describeProcessingFailure(replyError).metadata,
       });
 
       return "failed";
     }
-  }
-
-  /** Gets a user-friendly error response message. */
-  private getErrorResponseMessage(error: ProcessingError): string {
-    const template =
-      ERROR_RESPONSE_TEMPLATES.find((entry) => entry.match(error)) ??
-      ERROR_RESPONSE_TEMPLATES[ERROR_RESPONSE_TEMPLATES.length - 1];
-
-    return template.lines.join("\n");
   }
 
   /** Resolves the sender identity for replies from the inbound monitored recipient. */

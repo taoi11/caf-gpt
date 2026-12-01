@@ -15,15 +15,20 @@ interface CacheEntry {
   expiresAt: number;
 }
 
-/** Reuses recent R2 reads across instances in the same isolate. */
+interface BucketCache {
+  documents: Map<string, CacheEntry>;
+  latestReads: Map<string, symbol>;
+}
+
+/** Reuses recent R2 reads across instances with the same bucket binding. */
 export class DocumentRetriever {
-  private static documentCache = new Map<string, CacheEntry>();
+  private static bucketCaches = new WeakMap<R2Bucket, BucketCache>();
   private static readonly MAX_CACHE_SIZE = 50; // Limit size to prevent memory leaks (OOM)
   private static readonly CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL to prevent serving stale data
 
-  /** ⚡ Bolt: Expose a way to clear the cache, primarily for testing purposes */
+  /** Clears all bucket caches, primarily for testing. */
   public static clearCache(): void {
-    DocumentRetriever.documentCache.clear();
+    DocumentRetriever.bucketCaches = new WeakMap();
   }
 
   private logger = Logger.getInstance();
@@ -44,8 +49,14 @@ export class DocumentRetriever {
       }
 
       const key = `${agentName}/${filename}`;
+      let bucketCache = DocumentRetriever.bucketCaches.get(this.r2Bucket);
 
-      const cache = DocumentRetriever.documentCache;
+      if (!bucketCache) {
+        bucketCache = { documents: new Map(), latestReads: new Map() };
+        DocumentRetriever.bucketCaches.set(this.r2Bucket, bucketCache);
+      }
+
+      const cache = bucketCache.documents;
       const cached = cache.get(key);
 
       if (cached) {
@@ -60,39 +71,7 @@ export class DocumentRetriever {
         }
       }
 
-      const object = await this.r2Bucket.get(key);
-
-      if (!object) {
-        this.logger.warn("Document not found", { agentName });
-        throw new StorageNotFoundError(`Document not found: ${key}`);
-      }
-
-      const content = await object.text();
-
-      if (!content || content.trim().length === 0) {
-        this.logger.warn("Document is empty", { agentName });
-        throw new StorageNotFoundError(`Document is empty: ${key}`);
-      }
-
-      cache.set(key, {
-        content,
-        expiresAt: Date.now() + DocumentRetriever.CACHE_TTL_MS,
-      });
-
-      // Keep cache strictly bounded even when concurrent requests insert around the same time.
-      while (cache.size > DocumentRetriever.MAX_CACHE_SIZE) {
-        const oldestKey = cache.keys().next().value;
-
-        if (oldestKey === undefined) {
-          break;
-        }
-
-        cache.delete(oldestKey);
-      }
-
-      this.logger.info("Document retrieved successfully", { agentName, size: content.length });
-
-      return content;
+      return await this.readDocument(key, agentName, bucketCache);
     } catch (error) {
       if (
         error instanceof StorageValidationError ||
@@ -109,6 +88,49 @@ export class DocumentRetriever {
       throw new StorageConnectionError(
         `Failed to retrieve document: ${error instanceof Error ? error.message : String(error)}`
       );
+    }
+  }
+
+  /** Reads from R2; only the latest miss for a key may populate the cache. */
+  private async readDocument(
+    key: string,
+    agentName: string,
+    bucketCache: BucketCache
+  ): Promise<string> {
+    const { documents, latestReads } = bucketCache;
+    const read = Symbol();
+    latestReads.set(key, read);
+
+    try {
+      const object = await this.r2Bucket.get(key);
+
+      if (!object) {
+        this.logger.warn("Document not found", { agentName });
+        throw new StorageNotFoundError(`Document not found: ${key}`);
+      }
+
+      const content = await object.text();
+
+      if (!content || content.trim().length === 0) {
+        this.logger.warn("Document is empty", { agentName });
+        throw new StorageNotFoundError(`Document is empty: ${key}`);
+      }
+
+      if (latestReads.get(key) === read) {
+        documents.set(key, { content, expiresAt: Date.now() + DocumentRetriever.CACHE_TTL_MS });
+
+        if (documents.size > DocumentRetriever.MAX_CACHE_SIZE) {
+          const oldestKey = documents.keys().next().value;
+
+          if (oldestKey !== undefined) documents.delete(oldestKey);
+        }
+      }
+
+      this.logger.info("Document retrieved successfully", { agentName, size: content.length });
+
+      return content;
+    } finally {
+      if (latestReads.get(key) === read) latestReads.delete(key);
     }
   }
 }
