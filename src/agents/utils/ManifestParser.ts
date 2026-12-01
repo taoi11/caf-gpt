@@ -14,6 +14,8 @@
  * - isSafeFilePath: Validates a relative file identifier that ends with .md
  */
 
+import { StorageValidationError } from "../../errors";
+
 const SEPARATOR_CELL_PATTERN = /^:?-{3,}:?$/;
 const SAFE_SEGMENT_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const WINDOWS_DRIVE_PATTERN = /^[a-zA-Z]:[\\/]/;
@@ -71,9 +73,10 @@ function isHeaderRow(cells: string[]): boolean {
   );
 }
 
-/** Extract ordered, safe index rows from markdown and count malformed or unsafe rows. */
+/** Extract ordered, safe index rows, counting skipped rows and rejecting duplicate IDs. */
 export function parseManifestIndex(markdown: string): ManifestIndex {
   const rows: ManifestRow[] = [];
+  const ids = new Set<string>();
   let skippedRows = 0;
 
   for (const rawLine of markdown.split(/\r?\n/)) {
@@ -81,19 +84,33 @@ export function parseManifestIndex(markdown: string): ManifestIndex {
 
     if (!line.startsWith("|") || !line.endsWith("|")) continue;
 
-    const cells = line
-      .split("|")
-      .slice(1, -1)
-      .map((cell) => cell.trim());
+    const parts = line.slice(1).split(/(?<!\\)\|/);
 
-    if (cells.every((cell) => SEPARATOR_CELL_PATTERN.test(cell)) || isHeaderRow(cells)) continue;
-
-    if (cells.length !== 3 || !isSafeId(cells[0]) || !isSafeFilePath(cells[2])) {
+    if (parts.pop() !== "") {
       skippedRows += 1;
       continue;
     }
 
-    rows.push({ id: cells[0], title: cells[1], file: cells[2] });
+    const cells = parts.map((cell) => cell.replaceAll("\\|", "|").trim());
+    const [id, title, file] = cells;
+
+    if (cells.every((cell) => SEPARATOR_CELL_PATTERN.test(cell)) || isHeaderRow(cells)) continue;
+
+    if (cells.length !== 3 || !isSafeId(id)) {
+      skippedRows += 1;
+      continue;
+    }
+
+    if (ids.has(id)) throw new StorageValidationError("Policy index contains duplicate IDs");
+
+    ids.add(id);
+
+    if (!isSafeFilePath(file)) {
+      skippedRows += 1;
+      continue;
+    }
+
+    rows.push({ id, title, file });
   }
 
   return { rows, skippedRows };
