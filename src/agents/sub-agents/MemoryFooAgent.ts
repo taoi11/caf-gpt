@@ -20,6 +20,9 @@ const UPDATE_MEMORY_TOOL = "update_memory";
 const LEAVE_MEMORY_UNCHANGED_TOOL = "leave_memory_unchanged";
 const MEMORY_UPDATE_MAX_STEPS = 3;
 
+// DND 2277-E uses one letter and eight digits; the memory prompt also shows the spaced 2-3-3 form.
+const SERVICE_NUMBER_PATTERN = /\b[A-Z](?:\d{8}|\d{2} \d{3} \d{3})\b/i;
+
 /** Finds unsupported tool calls, including calls the SDK could not validate or execute. */
 function hasUnsupportedMemoryTool<Tools extends ToolSet>({
   steps,
@@ -126,6 +129,12 @@ ${agentReply}
               if (content.length > MEMORY_MAX_CONTENT_LENGTH) {
                 throw new Error(
                   `Memory content is ${content.length} characters; maximum is ${MEMORY_MAX_CONTENT_LENGTH}. Rewrite the full narrative shorter.`
+                );
+              }
+
+              if (SERVICE_NUMBER_PATTERN.test(content)) {
+                throw new Error(
+                  "Memory content contains a CAF service number. Rewrite the full narrative without service numbers."
                 );
               }
 

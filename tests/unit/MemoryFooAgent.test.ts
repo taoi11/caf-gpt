@@ -362,6 +362,58 @@ Paragraph 3: Currently focused on deployment preparation.`;
     expect(model.doGenerateCalls).toHaveLength(3);
   });
 
+  it.each([
+    "A12345678",
+    "a12 345 678",
+  ])("rejects a service number and accepts a clean rewrite (%s)", async (number) => {
+    const content = "Submitted a leave request.";
+    let step = 0;
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () =>
+        step++ === 0
+          ? toolCallResult("update_memory", { content: `Service number: (${number}).` }, "first")
+          : toolCallResult("update_memory", { content }, "rewritten"),
+    });
+
+    const result = await createRealLoopAgent(mockEnv, model).updateMemory("Memory", "Q", "A");
+
+    expect(result).toEqual({ updated: true, content });
+    expect(model.doGenerateCalls).toHaveLength(2);
+    expect(JSON.stringify(model.doGenerateCalls[1].prompt)).toContain(
+      "Rewrite the full narrative without service numbers"
+    );
+  });
+
+  it("never returns a memory update if all three submissions contain a service number", async () => {
+    let step = 0;
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () =>
+        toolCallResult("update_memory", { content: "Service number A12 345 678" }, `bad-${++step}`),
+    });
+
+    const agent = createRealLoopAgent(mockEnv, model);
+
+    await expect(agent.updateMemory("Memory", "Q", "A")).rejects.toThrow("recognized memory tool");
+    expect(model.doGenerateCalls).toHaveLength(3);
+  });
+
+  it("does not mistake longer identifiers or dates for modern service numbers", async () => {
+    const content = "References BA12345678, A123456789 and 12345678. Training starts 2026-02-18.";
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => toolCallResult("update_memory", { content }, "valid"),
+    });
+
+    await expect(
+      createRealLoopAgent(mockEnv, model).updateMemory("Memory", "Q", "A")
+    ).resolves.toEqual({
+      updated: true,
+      content,
+    });
+  });
+
   it("completes a valid first tool call in one real SDK step", async () => {
     const model = new MockLanguageModelV3({
       doGenerate: async () =>
