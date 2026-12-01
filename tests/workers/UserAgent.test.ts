@@ -699,6 +699,93 @@ describe("UserAgent email processing", () => {
     expect(contexts[3]).not.toContain("TURN-TWO-ANSWER");
   });
 
+  it("keeps an existing thread alias when a new turn references two threads", async () => {
+    const sender = "thread-mixed@forces.gc.ca";
+    const first = "<first@example.com>";
+    const second = "<second@example.com>";
+
+    const contexts = await runAsUser(sender, async (instance) => {
+      mockSuccessfulReply(instance);
+      const primeFoo = mockPrimeFoo(async () => ({ shouldRespond: true, content: "Answer" }));
+
+      await instance.onEmail(createAgentEmail(sender, { messageId: first, body: "FIRST-THREAD" }));
+      await instance.onEmail(
+        createAgentEmail(sender, { messageId: second, body: "SECOND-THREAD" })
+      );
+      await instance.onEmail(
+        createAgentEmail(sender, {
+          messageId: "<mixed@example.com>",
+          body: "MIXED-TURN",
+          headers: { "in-reply-to": first, references: second },
+        })
+      );
+      await instance.onEmail(
+        createAgentEmail(sender, {
+          messageId: "<follow-up@example.com>",
+          headers: { "in-reply-to": second },
+        })
+      );
+
+      return primeFoo.mock.calls.map(([context]) => context);
+    });
+
+    expect(contexts[2]).toContain("FIRST-THREAD");
+    expect(contexts[2]).not.toContain("SECOND-THREAD");
+    expect(contexts[3]).toContain("SECOND-THREAD");
+    expect(contexts[3]).not.toContain("FIRST-THREAD");
+    expect(contexts[3]).not.toContain("MIXED-TURN");
+  });
+
+  it("rolls back the turn and earlier alias when a later alias insert fails", async () => {
+    const sender = "thread-rollback@forces.gc.ca";
+
+    const result = await runAsUser(sender, async (instance) => {
+      const sends = mockSuccessfulReply(instance, "Answer", "outbound@example.com");
+      await instance.runThreadHistoryPrune(undefined);
+      void instance.sql`CREATE TRIGGER reject_outbound_alias BEFORE INSERT ON cafgpt_thread_messages
+        WHEN NEW.message_id = '<outbound@example.com>'
+        BEGIN SELECT RAISE(ABORT, 'fixture alias insert failed'); END`;
+
+      await instance.onEmail(createAgentEmail(sender, { messageId: "<inbound@example.com>" }));
+
+      return {
+        sends: sends.mock.calls.length,
+        turns: instance.sql`SELECT id FROM cafgpt_thread_turns`,
+        aliases: instance.sql`SELECT message_id FROM cafgpt_thread_messages`,
+      };
+    });
+
+    expect(result).toEqual({ sends: 1, turns: [], aliases: [] });
+  });
+
+  it("retains the prior body in model history despite a long folded recipient header", async () => {
+    const sender = "thread-header-budget@forces.gc.ca";
+    const first = "<long-recipients@example.com>";
+
+    const contexts = await runAsUser(sender, async (instance) => {
+      mockSuccessfulReply(instance);
+      const primeFoo = mockPrimeFoo(async () => ({ shouldRespond: true, content: "Answer" }));
+      const address = `${"a".repeat(50)}@example.com`;
+
+      const email = createAgentEmail(sender, {
+        messageId: first,
+        to: ["agent@caf-gpt.com", ...Array.from({ length: 180 }, () => address)],
+        body: "INBOUND-BODY-MARKER",
+      });
+
+      const raw = new TextDecoder().decode(await email.getRaw());
+      const folded = raw.replace(/^To: .+$/m, (line) => line.replaceAll(", ", ",\r\n "));
+      email.getRaw.mockResolvedValue(new TextEncoder().encode(folded));
+
+      await instance.onEmail(email);
+      await instance.onEmail(createAgentEmail(sender, { headers: { "in-reply-to": first } }));
+
+      return primeFoo.mock.calls.map(([context]) => context);
+    });
+
+    expect(contexts[1]).toContain("INBOUND-BODY-MARKER");
+  });
+
   it("never matches another sender's thread, matches our outbound id, and drops expired turns", async () => {
     const owner = "thread-owner@forces.gc.ca";
     const other = "thread-other@forces.gc.ca";
@@ -1061,6 +1148,42 @@ describe("UserAgent email processing", () => {
     expect(result.sends).toHaveLength(2);
     expect(result.sends[0][0].to).toBe("parse@forces.gc.ca");
     expect(result.rawReads).toBe(2);
+  });
+
+  it.each([
+    "null-prototype rejection",
+    "unreadable error name",
+  ])("sends one generic sender-only error reply for a %s", async (kind) => {
+    const sender = "raw-failure@forces.gc.ca";
+
+    const sent = await runAsUser(sender, async (instance) => {
+      const email = createAgentEmail(sender, { to: ["agent@caf-gpt.com", "other@example.com"] });
+
+      const error =
+        kind === "null-prototype rejection"
+          ? Object.create(null)
+          : Object.defineProperty(new Error("fixture"), "name", {
+              get: () => {
+                throw new Error("cannot read name");
+              },
+            });
+
+      email.getRaw.mockRejectedValue(error);
+      const sends = mockBindingSend(instance);
+
+      await instance.onEmail(email);
+
+      return sends.mock.calls.map(([message]) => message);
+    });
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({
+      to: sender,
+      subject: "Error Processing Email",
+      text: "Something went sideways on my end while processing your email.\nPlease try again.",
+    });
+    expect(sent[0].cc).toBeUndefined();
+    expect(sent[0].html).toBeUndefined();
   });
 
   it("does not send a fallback or schedule memory after sendEmail fails", async () => {

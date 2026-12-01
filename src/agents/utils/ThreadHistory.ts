@@ -129,17 +129,16 @@ export function loadThreadHistory(
   return { threadId, history };
 }
 
-/** Store a capped turn and map its inbound, outbound and linked IDs; prune older turns. */
+/** Atomically store a capped turn, map its IDs without reassigning aliases, and prune older turns. */
 export function recordThreadTurn(
   sql: ThreadSql,
+  storage: Pick<DurableObjectStorage, "transactionSync">,
   parsedEmail: ParsedEmailData,
   block: string,
   existingThreadId: string | undefined,
   outboundMessageId: string | undefined,
   now: number
 ): void {
-  ensureThreadTables(sql);
-
   const ownId =
     parsedEmail.messageId && isValidMessageId(parsedEmail.messageId)
       ? parsedEmail.messageId
@@ -152,18 +151,24 @@ export function recordThreadTurn(
   if (!threadId) return;
 
   const storedBlock = block.slice(0, THREAD_HISTORY_MAX_CHARS);
-  void sql`INSERT INTO cafgpt_thread_turns (thread_id, created_at, block) VALUES (${threadId}, ${now}, ${storedBlock})`;
   const mappedIds = [...(ownId ? [ownId] : []), ...(replyId ? [replyId] : []), ...linkedIds];
 
-  for (const messageId of mappedIds) {
-    void sql`INSERT OR REPLACE INTO cafgpt_thread_messages (message_id, thread_id, created_at)
-      VALUES (${messageId}, ${threadId}, ${now})`;
-  }
+  storage.transactionSync(() => {
+    ensureThreadTables(sql);
+    void sql`INSERT INTO cafgpt_thread_turns (thread_id, created_at, block) VALUES (${threadId}, ${now}, ${storedBlock})`;
 
-  void sql`DELETE FROM cafgpt_thread_turns WHERE thread_id = ${threadId} AND id NOT IN (
-    SELECT id FROM cafgpt_thread_turns WHERE thread_id = ${threadId}
-    ORDER BY created_at DESC, id DESC LIMIT ${THREAD_HISTORY_MAX_TURNS})`;
-  pruneThreadHistory(sql, now);
+    for (const messageId of mappedIds) {
+      void sql`INSERT INTO cafgpt_thread_messages (message_id, thread_id, created_at)
+        VALUES (${messageId}, ${threadId}, ${now})
+        ON CONFLICT(message_id) DO UPDATE SET created_at = excluded.created_at
+        WHERE cafgpt_thread_messages.thread_id = excluded.thread_id`;
+    }
+
+    void sql`DELETE FROM cafgpt_thread_turns WHERE thread_id = ${threadId} AND id NOT IN (
+      SELECT id FROM cafgpt_thread_turns WHERE thread_id = ${threadId}
+      ORDER BY created_at DESC, id DESC LIMIT ${THREAD_HISTORY_MAX_TURNS})`;
+    pruneThreadHistory(sql, now);
+  });
 }
 
 /** Delete expired turns and mappings, returning the remaining turn count. */
