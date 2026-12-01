@@ -48,9 +48,10 @@ const ORCHESTRATOR_CONFIG: LLMModelConfig = {
   maxOutputTokens: 16384,
 };
 
-// Small model config - focused document Q&A, selection, and generation.
+// Specialist config - focused document Q&A, selection, and generation.
+// Uses the main model because Workers AI retired glm-5.3-flash on 2026-11-20.
 const SPECIALIST_CONFIG: LLMModelConfig = {
-  model: "@cf/zai-org/glm-5.3-flash",
+  model: "@cf/zai-org/glm-5.3",
   temperature: 0,
   maxOutputTokens: 16384,
 };

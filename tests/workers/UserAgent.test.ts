@@ -1452,7 +1452,7 @@ describe("UserAgent email processing", () => {
     });
 
     expect(result.requests).toHaveLength(1);
-    expect(result.requests[0][0]).toBe("@cf/zai-org/glm-5.3-flash");
+    expect(result.requests[0][0]).toBe("@cf/zai-org/glm-5.3");
     expect(result.requests[0][1]).toMatchObject({
       reasoning_effort: "high",
       tool_choice: "required",

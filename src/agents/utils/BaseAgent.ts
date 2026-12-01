@@ -69,7 +69,7 @@ function isOpenAIResponsesModel(model: string): boolean {
 
 /** Creates model-specific reasoning and storage options for AI SDK calls. */
 export function createProviderOptions(model: string): ModelProviderOptions | undefined {
-  if (model === "@cf/zai-org/glm-5.3" || model === "@cf/zai-org/glm-5.3-flash") {
+  if (model === "@cf/zai-org/glm-5.3") {
     return { "workers-ai": { reasoning_effort: "high" } };
   }
 

@@ -83,9 +83,7 @@ describe("native Workers AI model routing and tool loop", () => {
     expect(run).toHaveBeenCalledTimes(2);
 
     for (const [model, inputs, options] of run.mock.calls) {
-      expect(model).toBe(
-        agent === "primeFoo" ? "@cf/zai-org/glm-5.3" : "@cf/zai-org/glm-5.3-flash"
-      );
+      expect(model).toBe("@cf/zai-org/glm-5.3");
       expect(inputs).toMatchObject({
         reasoning_effort: "high",
         temperature: 0,
