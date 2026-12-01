@@ -7,6 +7,7 @@
  * - AutoReplyCategory: Content-free category label for a matched auto-reply signal
  * - AutoReplyDetection: Detection result for auto-reply signals
  * - detectAutoReply: Detects common auto-reply and bounce indicators
+ * - normalizeHeaders: Merges case-insensitive duplicate headers
  */
 
 import type { ParsedEmailData } from "../types";
@@ -64,16 +65,12 @@ const AUTO_REPLY_SENDER_PATTERNS = [
   /^bounce\b/i,
 ];
 
-// Detect common auto-reply/bounce signals to prevent mail loops
+/** Detects auto-reply or bounce signals, requiring a header match before using subject/sender. */
 export function detectAutoReply(parsedEmail: ParsedEmailData): AutoReplyDetection {
   const headers = normalizeHeaders(parsedEmail.headers);
   const reasons: string[] = [];
-  const lowConfidenceReasons: string[] = [];
   const categories: AutoReplyCategory[] = [];
-  const lowConfidenceCategories: AutoReplyCategory[] = [];
-  let matchedHeaders: string[] = [];
-
-  const autoSubmitted = getHeaderValue(headers, "auto-submitted");
+  const autoSubmitted = headers["auto-submitted"];
   const autoSubmittedToken = autoSubmitted?.split(";")[0]?.trim().toLowerCase();
 
   if (autoSubmittedToken && autoSubmittedToken !== "no") {
@@ -81,7 +78,7 @@ export function detectAutoReply(parsedEmail: ParsedEmailData): AutoReplyDetectio
     categories.push("auto_submitted");
   }
 
-  const precedence = getHeaderValue(headers, "precedence");
+  const precedence = headers.precedence;
 
   const precedenceToken = precedence
     ?.split(/[,;\s]/)[0]
@@ -93,72 +90,47 @@ export function detectAutoReply(parsedEmail: ParsedEmailData): AutoReplyDetectio
     categories.push("precedence");
   }
 
-  const contentType = getHeaderValue(headers, "content-type")?.toLowerCase() ?? "";
+  const mediaType = headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
 
-  if (contentType.includes("multipart/report") || contentType.includes("message/delivery-status")) {
-    reasons.push(`Content-Type: ${contentType}`);
+  if (mediaType === "multipart/report" || mediaType === "message/delivery-status") {
+    reasons.push(`Content-Type: ${mediaType}`);
     categories.push("delivery_report");
   }
 
-  if (hasAnyHeader(headers, AUTO_REPLY_HEADERS)) {
-    matchedHeaders = AUTO_REPLY_HEADERS.filter((header) => header in headers);
+  const matchedHeaders = AUTO_REPLY_HEADERS.filter((header) => header in headers);
+
+  if (matchedHeaders.length > 0) {
     reasons.push(`Auto-reply headers: ${matchedHeaders.join(", ")}`);
     categories.push("auto_reply_header");
   }
 
+  if (reasons.length === 0) return { ignore: false, reasons, categories, matchedHeaders };
+
   const subject = parsedEmail.subject ?? "";
 
   if (AUTO_REPLY_SUBJECT_PATTERNS.some((pattern) => pattern.test(subject))) {
-    lowConfidenceReasons.push(`Subject: ${subject}`);
-    lowConfidenceCategories.push("subject_pattern");
+    reasons.push(`Subject: ${subject}`);
+    categories.push("subject_pattern");
   }
 
   const senderLocalPart = parsedEmail.from?.split("@")[0] ?? "";
 
   if (AUTO_REPLY_SENDER_PATTERNS.some((pattern) => pattern.test(senderLocalPart))) {
-    lowConfidenceReasons.push(`Sender: ${parsedEmail.from}`);
-    lowConfidenceCategories.push("sender_pattern");
+    reasons.push(`Sender: ${parsedEmail.from}`);
+    categories.push("sender_pattern");
   }
 
-  if (reasons.length === 0) {
-    return { ignore: false, reasons: [], categories: [], matchedHeaders: [] };
-  }
-
-  return {
-    ignore: true,
-    reasons: [...reasons, ...lowConfidenceReasons],
-    categories: [...categories, ...lowConfidenceCategories],
-    matchedHeaders,
-  };
+  return { ignore: true, reasons, categories, matchedHeaders };
 }
 
-// Read header value from normalized header map
-function getHeaderValue(headers: Record<string, string>, name: string): string | undefined {
-  return headers[name] ?? headers[name.toLowerCase()];
-}
-
-// Check if any auto-reply header is present
-function hasAnyHeader(headers: Record<string, string>, headerNames: string[]): boolean {
-  return headerNames.some((header) => header in headers);
-}
-
-// Normalize header keys to lowercase for consistent lookups
+/** Lowercases header names, joining duplicate values in arrival order. */
 function normalizeHeaders(headers?: Record<string, string>) {
   const normalized: Record<string, string> = {};
 
-  if (!headers) {
-    return normalized;
-  }
-
-  for (const [key, value] of Object.entries(headers)) {
+  for (const [key, value] of Object.entries(headers ?? {})) {
     const lowerKey = key.toLowerCase();
-
-    if (normalized[lowerKey]) {
-      normalized[lowerKey] = `${normalized[lowerKey]}, ${value}`;
-      continue;
-    }
-
-    normalized[lowerKey] = value;
+    const previous = normalized[lowerKey];
+    normalized[lowerKey] = previous ? `${previous}, ${value}` : value;
   }
 
   return normalized;

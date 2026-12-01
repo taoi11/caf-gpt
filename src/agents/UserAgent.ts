@@ -1,30 +1,8 @@
 /**
- * src/agents/UserAgent.ts
- *
- * Durable Cloudflare Agents SDK email agent for per-user CAF-GPT processing
- *
- * Top-level declarations:
- * - UserAgentState: Persistent per-user state stored by the Agents runtime
- * - MemoryUpdateTask: Scheduled memory update payload
- * - UserAgent: Durable Object-backed email agent with AI response and memory scheduling
- * - persistPrunedVersions: Shared memory-version prune + conditional state write helper
- * - getUserAgentId: Converts a normalized sender email into a stable Agent instance id
- *
- * Replies carry the agent answer and signature, then Outlook-style quoted history of the inbound
- * email (components/QuotedHistory; its body already carries the earlier chain). A quote that
- * cannot be built throws QuotedHistoryError before sending, so the funny error reply runs instead
- * of a quoteless reply. The quote's Sent: line uses the user's UTC offset learned from their own
- * Outlook quote of our previous reply (utils/SentTimeZone); a quoted CAF-GPT Sent: line that
- * teaches nothing is logged at error level with a fixed reason and the reply still goes out with
- * the saved offset or America/Edmonton. Replies thread via In-Reply-To/References, plus a child
- * Thread-Index/Thread-Topic when the inbound email has a Thread-Index (Exchange groups conversations by it, not by RFC 5322 headers). Prior turns (inbound email plus our reply) are kept in DO SQLite
- * (utils/ThreadHistory) and appended to the model context of the user's next reply.
- *
- * Inbound logging contract: every onEmail invocation logs one receipt line, one line per skip path,
- * and exactly one terminal "Inbound email outcome" line, all tagged with the random per-message
- * emailRef the Worker assigns and passes in the internal x-caf-gpt-email-ref header, so it matches
- * the Worker boundary "Email routed" line. Logs never carry addresses (domains only), subjects,
- * bodies, prompts, or model output.
+ * src/agents/UserAgent.ts — per-user email delivery, thread history and memory.
+ * - UserAgentState / MemoryUpdateTask: Durable state and scheduled memory input.
+ * - getUserAgentId: Encodes a normalized sender for routing.
+ * - UserAgent: Handles mail and scheduled maintenance.
  */
 
 import { Agent } from "agents";
@@ -100,8 +78,6 @@ interface MemoryUpdateTask {
   agentReply: string;
 }
 
-type ProcessingError = Error | string;
-
 /** Terminal outcome of one inbound email invocation. */
 type InboundOutcome = "replied" | "skipped" | "error";
 
@@ -112,12 +88,6 @@ type ErrorReplyStatus = "sent" | "failed" | "skipped_unauthorized" | "not_attemp
 interface InboundLogContext {
   emailRef: string;
   senderDomain: string;
-}
-
-/** Prime Foo response indicating whether there is content to send. */
-interface AIResponseResult {
-  shouldRespond: boolean;
-  content?: string;
 }
 
 /** Content-free result of the normal reply send. */
@@ -135,10 +105,6 @@ interface SentReply {
 interface ReplyThreadingOptions {
   inReplyTo?: string;
   headers?: Record<string, string>;
-}
-
-interface EmailHeaderMap {
-  [headerName: string]: string;
 }
 
 /** Converts a normalized sender email into a stable Agent instance id. */
@@ -204,15 +170,15 @@ export class UserAgent extends Agent<Env, UserAgentState> {
         return;
       }
 
-      const autoReplyDetection = detectAutoReply(parsedEmail);
+      const { ignore, reasons, categories, matchedHeaders } = detectAutoReply(parsedEmail);
 
-      if (autoReplyDetection.ignore) {
+      if (ignore) {
         // Only fixed category labels and allowlisted header names; `reasons` quotes header values.
         this.logger.info("Ignoring auto-reply or bounce email", {
           ...logContext,
-          reasonCount: autoReplyDetection.reasons.length,
-          categories: autoReplyDetection.categories,
-          matchedHeaders: autoReplyDetection.matchedHeaders,
+          reasonCount: reasons.length,
+          categories,
+          matchedHeaders,
         });
         outcome = "skipped";
         outcomeReason = "auto_reply";
@@ -250,7 +216,6 @@ export class UserAgent extends Agent<Env, UserAgentState> {
       );
 
       const sentTimeRecorded = await this.recordSentTime(sentReply, logContext);
-
       await this.recordThread(
         parsedEmail,
         response.content,
@@ -277,13 +242,18 @@ export class UserAgent extends Agent<Env, UserAgentState> {
       outcome = "replied";
       outcomeReason = "reply_sent";
     } catch (error) {
+      const failure = this.describeProcessingFailure(error);
       this.logger.error("Email processing failed", {
         ...logContext,
-        ...getSafeErrorMetadata(error),
+        ...failure.metadata,
         sendAttempted,
       });
       outcome = "error";
-      outcomeReason = this.classifyProcessingFailure(error, sendAttempted, config);
+      outcomeReason = !config
+        ? "config_unavailable"
+        : sendAttempted
+          ? "reply_send_failed"
+          : failure.reason;
 
       if (sendAttempted || !config) {
         errorReply = "not_attempted";
@@ -292,7 +262,7 @@ export class UserAgent extends Agent<Env, UserAgentState> {
       }
 
       errorReply = await this.handleProcessingError(
-        this.parseProcessingError(error),
+        failure.replyText,
         parsedEmail,
         config,
         logContext
@@ -305,33 +275,37 @@ export class UserAgent extends Agent<Env, UserAgentState> {
         durationMs: Date.now() - startTime,
       };
 
-      if (errorReply !== undefined) {
-        Object.assign(outcomeFields, { errorReply });
-      }
-
-      if (outcome === "error") {
-        this.logger.error("Inbound email outcome", outcomeFields);
-      } else {
-        this.logger.info("Inbound email outcome", outcomeFields);
-      }
+      if (errorReply !== undefined) Object.assign(outcomeFields, { errorReply });
+      this.logger[outcome === "error" ? "error" : "info"]("Inbound email outcome", outcomeFields);
     }
   }
 
-  /** Maps a caught inbound failure to a content-free terminal outcome reason. */
-  private classifyProcessingFailure<ErrorValue>(
-    error: ErrorValue,
-    sendAttempted: boolean,
-    config: AppConfig | undefined
-  ): string {
-    if (!config) return "config_unavailable";
+  /** Describes a caught value without coercing it or letting failed inspection suppress a reply. */
+  private describeProcessingFailure<ErrorValue>(error: ErrorValue) {
+    const fallback = ERROR_RESPONSE_TEMPLATES[ERROR_RESPONSE_TEMPLATES.length - 1];
 
-    if (sendAttempted) return "reply_send_failed";
+    try {
+      const reason =
+        error instanceof QuotedHistoryError
+          ? error.reason
+          : error instanceof EmailValidationError
+            ? "content_validation_failed"
+            : "processing_failed";
 
-    if (error instanceof QuotedHistoryError) return error.reason;
+      const template = ERROR_RESPONSE_TEMPLATES.find((entry) => entry.match(error)) ?? fallback;
 
-    if (error instanceof EmailValidationError) return "content_validation_failed";
-
-    return "processing_failed";
+      return {
+        reason,
+        replyText: template.lines.join("\n"),
+        metadata: getSafeErrorMetadata(error),
+      };
+    } catch {
+      return {
+        reason: "processing_failed",
+        replyText: fallback.lines.join("\n"),
+        metadata: { errorName: "UnknownError" },
+      };
+    }
   }
 
   /** Runs a durable scheduled memory update after a successful email reply. */
@@ -383,10 +357,9 @@ export class UserAgent extends Agent<Env, UserAgentState> {
   }
 
   /**
-   * Prunes expired memory versions and persists when the list changed.
-   * @returns The pruned versions list for callers that continue updating state
+   * Prunes expired memory versions and persists only when the list changed.
    */
-  private persistPrunedVersions(now: number): MemoryVersion[] {
+  private persistPrunedVersions(now: number): void {
     const storedVersions = this.state.versions ?? [];
     const versions = retainMemoryVersions(storedVersions, now);
 
@@ -396,22 +369,17 @@ export class UserAgent extends Agent<Env, UserAgentState> {
     ) {
       this.setState({ memory: this.state.memory, versions });
     }
-
-    return versions;
   }
 
   /** Parses an AgentEmail into CAF-GPT's internal ParsedEmailData shape. */
   private async parseEmail(email: AgentEmail, rawEmail: Uint8Array): Promise<ParsedEmailData> {
-    const parser = new PostalMime();
-    const parsed = await parser.parse(rawEmail);
+    const parsed = await new PostalMime().parse(rawEmail);
     const headers = this.buildHeaderMap(email.headers);
-    const rawTextBody = parsed.text ?? "";
-    const rawHtmlBody = parsed.html;
-
-    const derivedBody =
-      rawTextBody.trim().length > 0 ? rawTextBody : rawHtmlBody ? htmlToText(rawHtmlBody) : "";
-
-    const fromAddresses = this.extractAddresses(parsed.from ? [parsed.from] : undefined);
+    const { html } = parsed;
+    const text = parsed.text ?? "";
+    const from = parsed.from ? [parsed.from] : undefined;
+    const fromAddresses = this.extractAddresses(from);
+    const sent = parsed.date ? new Date(parsed.date) : undefined;
 
     return {
       envelopeFrom: normalizeEmailAddress(email.from),
@@ -423,18 +391,18 @@ export class UserAgent extends Agent<Env, UserAgentState> {
       cc: this.extractAddresses(parsed.cc),
       subject: parsed.subject ?? email.headers.get("subject") ?? "",
       headers,
-      body: derivedBody,
-      html: rawHtmlBody,
+      body: text.trim() ? text : html ? htmlToText(html) : "",
+      html,
       messageId: parsed.messageId ?? email.headers.get("message-id") ?? undefined,
       inReplyTo: parsed.inReplyTo ?? email.headers.get("in-reply-to") ?? undefined,
       references: parsed.references ?? email.headers.get("references") ?? undefined,
-      date: parsed.date ? new Date(parsed.date) : new Date(),
+      date: sent ?? new Date(),
       quoteHeaders: {
-        from: formatOutlookMailbox(parsed.from ? [parsed.from] : undefined)[0] ?? "",
+        from: formatOutlookMailbox(from)[0] ?? "",
         to: formatOutlookMailbox(parsed.to),
         cc: formatOutlookMailbox(parsed.cc),
         // Only a real Date header; the quote never invents a Sent time.
-        sent: parsed.date ? new Date(parsed.date) : undefined,
+        sent,
       },
     };
   }
@@ -444,19 +412,18 @@ export class UserAgent extends Agent<Env, UserAgentState> {
     parsedEmail: ParsedEmailData,
     config: AppConfig
   ): "missing_sender" | "self_sender" | undefined {
-    if (!parsedEmail.envelopeFrom) {
-      return "missing_sender";
-    }
+    if (!parsedEmail.envelopeFrom) return "missing_sender";
 
-    const normalizedFrom = normalizeEmailAddress(parsedEmail.envelopeFrom);
+    return this.getSelfAddresses(config).includes(normalizeEmailAddress(parsedEmail.envelopeFrom))
+      ? "self_sender"
+      : undefined;
+  }
 
-    const selfAddresses = new Set(
-      [config.email.agentFromEmail, ...config.email.monitoredAddresses].map((address) =>
-        normalizeEmailAddress(address)
-      )
+  /** Normalizes the configured CAF-GPT sender and monitored addresses. */
+  private getSelfAddresses(config: AppConfig): string[] {
+    return [config.email.agentFromEmail, ...config.email.monitoredAddresses].map(
+      normalizeEmailAddress
     );
-
-    return selfAddresses.has(normalizedFrom) ? "self_sender" : undefined;
   }
 
   /** Validates inbound content before recipient policy handles reply-all candidates. */
@@ -493,12 +460,10 @@ ${parsedEmail.body}`;
   }
 
   /** Gets the Prime Foo response using the current Agent state memory. */
-  private async getAIResponse(emailContext: string, config: AppConfig): Promise<AIResponseResult> {
-    if (!this.agentCoordinator) {
-      this.agentCoordinator = await AgentCoordinator.create(this.env, config);
-    }
+  private async getAIResponse(emailContext: string, config: AppConfig) {
+    this.agentCoordinator ??= await AgentCoordinator.create(this.env, config);
 
-    return await this.agentCoordinator.processWithPrimeFoo(emailContext, this.state.memory);
+    return this.agentCoordinator.processWithPrimeFoo(emailContext, this.state.memory);
   }
 
   /** Sends a normal reply through the Agents SDK and Email Service binding. */
@@ -582,10 +547,7 @@ ${parsedEmail.body}`;
     config: AppConfig,
     logContext: InboundLogContext
   ): SentZoneDecision {
-    const selfAddresses = [config.email.agentFromEmail, ...config.email.monitoredAddresses].map(
-      (address) => normalizeEmailAddress(address)
-    );
-
+    const selfAddresses = this.getSelfAddresses(config);
     let decision: SentZoneDecision;
 
     try {
@@ -676,6 +638,7 @@ ${parsedEmail.body}`;
       const replyBlock = `\n\n________________________________\nFrom: CAF-GPT\n\n${htmlToText(replyContent) || replyContent.trim()}`;
       recordThreadTurn(
         this.sql.bind(this),
+        this.ctx.storage,
         parsedEmail,
         // Each side gets half the block cap so a long answer cannot push out the inbound email.
         replyBlock.slice(0, THREAD_HISTORY_MAX_CHARS / 2) +
@@ -720,7 +683,7 @@ ${parsedEmail.body}`;
 
   /** Attempts one sender-only structured error reply, swallows every reply failure, and reports the result. */
   private async handleProcessingError(
-    error: ProcessingError,
+    replyText: string,
     parsedEmail: ParsedEmailData,
     config: AppConfig,
     logContext: InboundLogContext
@@ -745,7 +708,7 @@ ${parsedEmail.body}`;
         from: { email: replyFromAddress, name: "CAF-GPT" },
         replyTo: replyFromAddress,
         subject: "Error Processing Email",
-        text: this.getErrorResponseMessage(error),
+        text: replyText,
         inReplyTo: threadingOptions.inReplyTo,
         headers: threadingOptions.headers,
       });
@@ -755,134 +718,68 @@ ${parsedEmail.body}`;
     } catch (replyError) {
       this.logger.error("Failed to send error reply", {
         ...logContext,
-        ...getSafeErrorMetadata(replyError),
+        ...this.describeProcessingFailure(replyError).metadata,
       });
 
       return "failed";
     }
   }
 
-  /** Gets a user-friendly error response message. */
-  private getErrorResponseMessage(error: ProcessingError): string {
-    const template =
-      ERROR_RESPONSE_TEMPLATES.find((entry) => entry.match(error)) ??
-      ERROR_RESPONSE_TEMPLATES[ERROR_RESPONSE_TEMPLATES.length - 1];
-
-    return template.lines.join("\n");
-  }
-
   /** Resolves the sender identity for replies from the inbound monitored recipient. */
   private resolveReplyFromAddress(parsedEmail: ParsedEmailData, config: AppConfig): string {
-    const monitoredAddresses = new Set(
-      config.email.monitoredAddresses.map((address) => normalizeEmailAddress(address))
-    );
-
     const inboundRecipient = normalizeEmailAddress(parsedEmail.envelopeTo);
 
-    return monitoredAddresses.has(inboundRecipient)
+    return config.email.monitoredAddresses.some(
+      (address) => normalizeEmailAddress(address) === inboundRecipient
+    )
       ? inboundRecipient
       : normalizeEmailAddress(config.email.agentFromEmail);
   }
 
-  /** Builds valid threading headers for an email reply. */
+  /** Builds reply threading from prior valid IDs and the original Message-ID. */
   private buildThreadingOptions(parsedEmail: ParsedEmailData): ReplyThreadingOptions {
-    if (!parsedEmail.messageId || !isValidMessageId(parsedEmail.messageId)) {
-      return {};
-    }
+    const { messageId } = parsedEmail;
 
-    const references = this.buildReferencesHeader(parsedEmail);
-
-    const threadingOptions: ReplyThreadingOptions = {
-      inReplyTo: parsedEmail.messageId,
-    };
-
-    if (references) {
-      threadingOptions.headers = { References: references };
-    }
-
-    return threadingOptions;
-  }
-
-  /** Converts a caught value into the error contract used for sender-facing templates. */
-  private parseProcessingError<ErrorValue>(error: ErrorValue): ProcessingError {
-    return error instanceof Error ? error : String(error);
-  }
-
-  /** Builds the reply References chain from prior threading headers plus the original Message-ID. */
-  private buildReferencesHeader(parsedEmail: ParsedEmailData): string {
-    const messageId = parsedEmail.messageId;
-
-    if (!messageId || !isValidMessageId(messageId)) {
-      return "";
-    }
+    if (!messageId || !isValidMessageId(messageId)) return {};
 
     const inboundReferences = parseMessageIdList(parsedEmail.references);
+    const fallbackIds = inboundReferences.length ? [] : parseMessageIdList(parsedEmail.inReplyTo);
+    const priorIds = fallbackIds.length === 1 ? fallbackIds : inboundReferences;
 
-    const priorMessageIds =
-      inboundReferences.length > 0 ? inboundReferences : parseMessageIdList(parsedEmail.inReplyTo);
+    const chain = [...new Set(priorIds.filter((id) => id !== messageId)), messageId];
 
-    const chain = [
-      ...new Set(priorMessageIds.filter((priorMessageId) => priorMessageId !== messageId)),
-      messageId,
-    ].join(" ");
+    // Keep a suffix, stopping at the first ID that would overrun the header limit.
+    let start = chain.length - 1;
+    let length = messageId.length;
 
-    return this.trimReferences(chain, REFERENCES_MAX_LENGTH);
-  }
-
-  /** Trims long References chains while keeping the most recent valid message IDs. */
-  private trimReferences(references: string, maxLength: number): string {
-    const trimmedReferences = references.trim();
-
-    if (trimmedReferences.length <= maxLength) {
-      return trimmedReferences;
+    while (start > 0 && length + chain[start - 1].length + 1 <= REFERENCES_MAX_LENGTH) {
+      length += chain[--start].length + 1;
     }
 
-    const messageIds = trimmedReferences
-      .split(/\s+/)
-      .filter((messageId) => messageId.length > 0 && isValidMessageId(messageId));
-
-    const kept: string[] = [];
-    let currentLength = 0;
-
-    for (let index = messageIds.length - 1; index >= 0; index--) {
-      const messageId = messageIds[index];
-      const neededLength = currentLength + (kept.length > 0 ? 1 : 0) + messageId.length;
-
-      if (neededLength > maxLength) {
-        break;
-      }
-
-      kept.unshift(messageId);
-      currentLength = neededLength;
-    }
-
-    return kept.join(" ");
+    return { inReplyTo: messageId, headers: { References: chain.slice(start).join(" ") } };
   }
 
   /** Extracts normalized mailbox addresses from parsed MIME address groups. */
-  private extractAddresses(addresses?: Address[]): string[] {
-    if (!addresses) {
-      return [];
-    }
-
-    return addresses.flatMap((entry) => {
-      if (entry.group) {
-        return entry.group.map((mailbox) => normalizeEmailAddress(mailbox.address));
-      }
-
-      return [normalizeEmailAddress(entry.address)];
-    });
+  private extractAddresses(addresses: Address[] = []): string[] {
+    return addresses.flatMap((entry) =>
+      entry.group
+        ? entry.group.map((mailbox) => normalizeEmailAddress(mailbox.address))
+        : [normalizeEmailAddress(entry.address)]
+    );
   }
 
   /** Builds minimal envelope-only metadata before untrusted MIME parsing. */
   private buildEnvelopeEmailData(email: AgentEmail): ParsedEmailData {
+    const envelopeFrom = normalizeEmailAddress(email.from);
+    const envelopeTo = normalizeEmailAddress(email.to);
+
     return {
-      envelopeFrom: normalizeEmailAddress(email.from),
-      envelopeTo: normalizeEmailAddress(email.to),
-      from: normalizeEmailAddress(email.from),
+      envelopeFrom,
+      envelopeTo,
+      from: envelopeFrom,
       replyTo: [],
       replyToPresent: false,
-      to: [normalizeEmailAddress(email.to)].filter(Boolean),
+      to: envelopeTo ? [envelopeTo] : [],
       cc: [],
       subject: "",
       body: "",
@@ -904,8 +801,8 @@ ${parsedEmail.body}`;
   }
 
   /** Builds a normalized header map with lowercase keys. */
-  private buildHeaderMap(headers: Headers): EmailHeaderMap {
-    const normalized: EmailHeaderMap = {};
+  private buildHeaderMap(headers: Headers) {
+    const normalized: Record<string, string> = {};
 
     headers.forEach((value, key) => {
       const lowerKey = key.toLowerCase();

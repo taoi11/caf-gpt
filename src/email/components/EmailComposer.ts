@@ -10,30 +10,28 @@
 
 import type { ParsedEmailData } from "../types";
 
-/**
- * Format an inbound email as an attributed history block (same layout the reply body used to
- * quote, so the model sees the same prior-turn text it did before).
- * @param originalMessage - Parsed inbound email whose headers/body are quoted
- */
-export function formatQuotedContent(originalMessage: ParsedEmailData): string {
-  // Create Outlook-style header block
-  const separator = "________________________________";
-  const from = `From: ${originalMessage.from}`;
-  // Use UTC string for now as requested
-  const sent = `Sent: ${originalMessage.date ? originalMessage.date.toUTCString() : "Unknown date"}`;
-  const to = `To: ${originalMessage.to.join("; ")}`;
-  const subject = `Subject: ${originalMessage.subject}`;
+/** Caps each header value in model history so it cannot crowd out the inbound body. */
+const HISTORY_HEADER_VALUE_MAX_CHARS = 256;
 
-  let headers = `${separator}\n${from}\n${sent}\n${to}`;
-
-  if (originalMessage.cc && originalMessage.cc.length > 0) {
-    headers += `\nCc: ${originalMessage.cc.join("; ")}`;
-  }
-
-  headers += `\n${subject}\n`;
-
-  // Append original body without '>' quoting
-  const body = originalMessage.body || "";
-
-  return `\n\n${headers}\n${body}`;
+/** Formats a parsed inbound email for model history, with capped headers and unprefixed body. */
+export function formatQuotedContent({
+  from,
+  date,
+  to,
+  cc,
+  subject,
+  body,
+}: ParsedEmailData): string {
+  return [
+    "",
+    "",
+    "________________________________",
+    `From: ${from.slice(0, HISTORY_HEADER_VALUE_MAX_CHARS)}`,
+    `Sent: ${date ? date.toUTCString() : "Unknown date"}`,
+    `To: ${to.join("; ").slice(0, HISTORY_HEADER_VALUE_MAX_CHARS)}`,
+    ...(cc?.length ? [`Cc: ${cc.join("; ").slice(0, HISTORY_HEADER_VALUE_MAX_CHARS)}`] : []),
+    `Subject: ${subject.slice(0, HISTORY_HEADER_VALUE_MAX_CHARS)}`,
+    "",
+    body || "",
+  ].join("\n");
 }

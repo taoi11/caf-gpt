@@ -12,6 +12,7 @@ import {
   parseManifestRows,
   parseManifestTable,
 } from "../../src/agents/utils/ManifestParser";
+import { StorageValidationError } from "../../src/errors";
 
 describe("parseManifestTable", () => {
   it("should parse valid 3-column rows to an Id-to-File map", () => {
@@ -133,6 +134,27 @@ describe("parseManifestRows", () => {
 });
 
 describe("parseManifestIndex", () => {
+  it.each([
+    "new.md",
+    "not-markdown.txt",
+  ])("fails validation rather than choosing a file for a duplicate ID (%s)", (file) => {
+    const markdown = `| 101 | Historical edition | old.md |\n| 101 | Current edition | ${file} |`;
+
+    expect(() => parseManifestIndex(markdown)).toThrow(StorageValidationError);
+    expect(() => parseManifestTable(markdown)).toThrow(StorageValidationError);
+  });
+
+  it("keeps escaped pipes inside Markdown title cells", () => {
+    const markdown = `| Id | Title | File |
+|---|---|---|
+| 101 | Resources \\| Policy | first.md |`;
+
+    expect(parseManifestIndex(markdown)).toEqual({
+      rows: [{ id: "101", title: "Resources | Policy", file: "first.md" }],
+      skippedRows: 0,
+    });
+  });
+
   it("counts malformed and unsafe body rows but not the header or separator", () => {
     const index = parseManifestIndex(`# Index
 | Id | Title | File |

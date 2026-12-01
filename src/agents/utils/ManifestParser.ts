@@ -9,9 +9,12 @@
  * - parseManifestIndex: Extracts ordered rows and counts malformed or unsafe table rows
  * - parseManifestRows: Extracts ordered Id/Title/File rows from a markdown table
  * - parseManifestTable: Extracts an Id-to-File map from a markdown table
+ * - isHeaderRow: Recognizes the table header
  * - isSafeId: Validates a relative file identifier without traversal or absolute paths
  * - isSafeFilePath: Validates a relative file identifier that ends with .md
  */
+
+import { StorageValidationError } from "../../errors";
 
 const SEPARATOR_CELL_PATTERN = /^:?-{3,}:?$/;
 const SAFE_SEGMENT_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
@@ -62,10 +65,7 @@ export interface ManifestIndex {
 /** Header cells of the shared policy index table, compared case-insensitively. */
 const HEADER_CELLS = ["id", "title", "file"] as const;
 
-/**
- * Whether a table row is the `| Id | Title | File |` header.
- * @param cells - Trimmed cells of one table row
- */
+/** Recognizes the `| Id | Title | File |` header in trimmed cells. */
 function isHeaderRow(cells: string[]): boolean {
   return (
     cells.length === HEADER_CELLS.length &&
@@ -73,14 +73,10 @@ function isHeaderRow(cells: string[]): boolean {
   );
 }
 
-/**
- * Parse a `| Id | Title | File |` markdown table into ordered rows and count the table rows that
- * were dropped (wrong column count, unsafe Id, or a File that is not a safe relative .md path), so
- * callers can log the count and fail loudly when nothing usable remains.
- * @param markdown - Index markdown that may include prose around the table
- */
+/** Extract ordered, safe index rows, counting skipped rows and rejecting duplicate IDs. */
 export function parseManifestIndex(markdown: string): ManifestIndex {
   const rows: ManifestRow[] = [];
+  const ids = new Set<string>();
   let skippedRows = 0;
 
   for (const rawLine of markdown.split(/\r?\n/)) {
@@ -88,40 +84,44 @@ export function parseManifestIndex(markdown: string): ManifestIndex {
 
     if (!line.startsWith("|") || !line.endsWith("|")) continue;
 
-    const cells = line
-      .split("|")
-      .slice(1, -1)
-      .map((cell) => cell.trim());
+    const parts = line.slice(1).split(/(?<!\\)\|/);
 
-    if (cells.every((cell) => SEPARATOR_CELL_PATTERN.test(cell)) || isHeaderRow(cells)) continue;
-
-    if (cells.length !== 3 || !isSafeId(cells[0]) || !isSafeFilePath(cells[2])) {
+    if (parts.pop() !== "") {
       skippedRows += 1;
       continue;
     }
 
-    rows.push({ id: cells[0], title: cells[1], file: cells[2] });
+    const cells = parts.map((cell) => cell.replaceAll("\\|", "|").trim());
+    const [id, title, file] = cells;
+
+    if (cells.every((cell) => SEPARATOR_CELL_PATTERN.test(cell)) || isHeaderRow(cells)) continue;
+
+    if (cells.length !== 3 || !isSafeId(id)) {
+      skippedRows += 1;
+      continue;
+    }
+
+    if (ids.has(id)) throw new StorageValidationError("Policy index contains duplicate IDs");
+
+    ids.add(id);
+
+    if (!isSafeFilePath(file)) {
+      skippedRows += 1;
+      continue;
+    }
+
+    rows.push({ id, title, file });
   }
 
   return { rows, skippedRows };
 }
 
-/**
- * Parse a `| Id | Title | File |` markdown table into ordered rows.
- * Invalid rows are dropped; use parseManifestIndex when the dropped-row count matters.
- * @param markdown - Index markdown that may include prose around the table
- */
+/** Extract ordered valid rows; use parseManifestIndex when skipped-row counts matter. */
 export function parseManifestRows(markdown: string): ManifestRow[] {
   return parseManifestIndex(markdown).rows;
 }
 
 /** Parse a `| Id | Title | File |` markdown table into an Id-to-File map. Invalid rows are skipped silently. */
 export function parseManifestTable(markdown: string): Map<string, string> {
-  const manifest = new Map<string, string>();
-
-  for (const row of parseManifestRows(markdown)) {
-    manifest.set(row.id, row.file);
-  }
-
-  return manifest;
+  return new Map(parseManifestRows(markdown).map(({ id, file }) => [id, file]));
 }

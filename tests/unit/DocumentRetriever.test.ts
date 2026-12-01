@@ -7,6 +7,7 @@
  * - Reuses cached documents within TTL
  * - Refetches documents after TTL expiry
  * - Evicts least-recently-used documents when cache reaches capacity
+ * - Protects new editions from slow reads and scopes cache hits to a binding
  * - clearCache removes cached documents
  */
 
@@ -85,5 +86,39 @@ describe("DocumentRetriever", () => {
     await retriever.getDocument("leave", "policy.md");
 
     expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not let a slower older read overwrite a newer cached edition", async () => {
+    const { bucket, get } = createR2Bucket();
+    const oldText = Promise.withResolvers<string>();
+    get.mockResolvedValueOnce({ text: vi.fn(() => oldText.promise) });
+    get.mockResolvedValueOnce({ text: vi.fn(async () => "New edition") });
+    const retriever = new DocumentRetriever(bucket);
+    const slow = retriever.getDocument("leave", "policy.md");
+
+    await expect(retriever.getDocument("leave", "policy.md")).resolves.toBe("New edition");
+    oldText.resolve("Old edition");
+    await expect(slow).resolves.toBe("Old edition");
+    await expect(retriever.getDocument("leave", "policy.md")).resolves.toBe("New edition");
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("only shares cache hits between retrievers using the same binding", async () => {
+    const sandbox = createR2Bucket();
+    sandbox.get.mockResolvedValueOnce({ text: vi.fn(async () => "Sandbox edition") });
+    const production = createR2Bucket();
+    production.get.mockResolvedValueOnce({ text: vi.fn(async () => "Production edition") });
+
+    await expect(
+      new DocumentRetriever(sandbox.bucket).getDocument("leave", "policy.md")
+    ).resolves.toBe("Sandbox edition");
+    await expect(
+      new DocumentRetriever(production.bucket).getDocument("leave", "policy.md")
+    ).resolves.toBe("Production edition");
+    await expect(
+      new DocumentRetriever(sandbox.bucket).getDocument("leave", "policy.md")
+    ).resolves.toBe("Sandbox edition");
+    expect(sandbox.get).toHaveBeenCalledOnce();
+    expect(production.get).toHaveBeenCalledOnce();
   });
 });

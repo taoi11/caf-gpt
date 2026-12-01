@@ -1,8 +1,7 @@
 /**
  * src/agents/utils/ThreadHistory.ts
  *
- * Per-user thread history kept in the UserAgent Durable Object's SQLite so Prime Foo keeps
- * prior-turn context after replies stopped quoting history into the email body
+ * UserAgent SQLite thread history supplies prior turns to Prime Foo.
  *
  * Top-level declarations:
  * - THREAD_HISTORY_MAX_CHARS: Cap on prior-turn text appended to the model context
@@ -12,6 +11,8 @@
  * - THREAD_HISTORY_PRUNE_INTERVAL_SECONDS: Interval of the scheduled prune while history exists
  * - ThreadSql: Injectable tagged-template SQL surface (Agent.sql)
  * - ThreadLookup: Matched thread id plus the history text to append
+ * - toMessageId: Normalize a structured outbound Message-ID
+ * - ensureThreadTables: Create the thread storage tables
  * - getThreadMessageIds: Valid Message-IDs that link an inbound email to an earlier turn
  * - loadThreadHistory: Finds the stored thread for an inbound email and returns its history
  * - recordThreadTurn: Stores the replied-to inbound email as the newest turn of its thread
@@ -57,7 +58,7 @@ interface TurnRow {
 }
 
 /** Normalizes an Email Service message id to an angle-bracketed Message-ID, if valid. */
-function toMessageId(value: string | undefined): string | undefined {
+export function toMessageId(value: string | undefined): string | undefined {
   if (!value) return undefined;
   const messageId = value.startsWith("<") ? value : `<${value}>`;
 
@@ -94,14 +95,7 @@ export function getThreadMessageIds(parsedEmail: ParsedEmailData): string[] {
     .slice(0, THREAD_HISTORY_MAX_LINKED_IDS);
 }
 
-/**
- * Finds the stored thread an inbound email continues and returns its prior turns (newest first,
- * the order nested quoting used), capped at THREAD_HISTORY_MAX_CHARS. Expired rows are pruned
- * first so they never reach the model.
- * @param sql - Agent SQL surface
- * @param parsedEmail - Parsed inbound email
- * @param now - Current epoch milliseconds
- */
+/** Find the linked thread and load newest-first turns, after pruning and within the text cap. */
 export function loadThreadHistory(
   sql: ThreadSql,
   parsedEmail: ParsedEmailData,
@@ -135,29 +129,16 @@ export function loadThreadHistory(
   return { threadId, history };
 }
 
-/**
- * Stores the answered turn's history block (our reply, then the inbound email) as the newest turn of its thread and maps
- * its Message-ID (and the ids it referenced) to the thread so the user's next reply finds it.
- * Each block is capped at THREAD_HISTORY_MAX_CHARS and each thread at THREAD_HISTORY_MAX_TURNS;
- * turns and mappings older than THREAD_HISTORY_RETENTION_MS are pruned.
- * @param sql - Agent SQL surface
- * @param parsedEmail - Parsed inbound email that was answered
- * @param block - Plain-text history block for this turn (our reply, then the inbound email)
- * @param existingThreadId - Thread id returned by loadThreadHistory, when one matched
- * @param outboundMessageId - Message-ID Email Service assigned our reply, so a reply that carries
- *   only In-Reply-To (no References) still matches
- * @param now - Current epoch milliseconds
- */
+/** Atomically store a capped turn, map its IDs without reassigning aliases, and prune older turns. */
 export function recordThreadTurn(
   sql: ThreadSql,
+  storage: Pick<DurableObjectStorage, "transactionSync">,
   parsedEmail: ParsedEmailData,
   block: string,
   existingThreadId: string | undefined,
   outboundMessageId: string | undefined,
   now: number
 ): void {
-  ensureThreadTables(sql);
-
   const ownId =
     parsedEmail.messageId && isValidMessageId(parsedEmail.messageId)
       ? parsedEmail.messageId
@@ -170,26 +151,27 @@ export function recordThreadTurn(
   if (!threadId) return;
 
   const storedBlock = block.slice(0, THREAD_HISTORY_MAX_CHARS);
-  void sql`INSERT INTO cafgpt_thread_turns (thread_id, created_at, block) VALUES (${threadId}, ${now}, ${storedBlock})`;
   const mappedIds = [...(ownId ? [ownId] : []), ...(replyId ? [replyId] : []), ...linkedIds];
 
-  for (const messageId of mappedIds) {
-    void sql`INSERT OR REPLACE INTO cafgpt_thread_messages (message_id, thread_id, created_at)
-      VALUES (${messageId}, ${threadId}, ${now})`;
-  }
+  storage.transactionSync(() => {
+    ensureThreadTables(sql);
+    void sql`INSERT INTO cafgpt_thread_turns (thread_id, created_at, block) VALUES (${threadId}, ${now}, ${storedBlock})`;
 
-  void sql`DELETE FROM cafgpt_thread_turns WHERE thread_id = ${threadId} AND id NOT IN (
-    SELECT id FROM cafgpt_thread_turns WHERE thread_id = ${threadId}
-    ORDER BY created_at DESC, id DESC LIMIT ${THREAD_HISTORY_MAX_TURNS})`;
-  pruneThreadHistory(sql, now);
+    for (const messageId of mappedIds) {
+      void sql`INSERT INTO cafgpt_thread_messages (message_id, thread_id, created_at)
+        VALUES (${messageId}, ${threadId}, ${now})
+        ON CONFLICT(message_id) DO UPDATE SET created_at = excluded.created_at
+        WHERE cafgpt_thread_messages.thread_id = excluded.thread_id`;
+    }
+
+    void sql`DELETE FROM cafgpt_thread_turns WHERE thread_id = ${threadId} AND id NOT IN (
+      SELECT id FROM cafgpt_thread_turns WHERE thread_id = ${threadId}
+      ORDER BY created_at DESC, id DESC LIMIT ${THREAD_HISTORY_MAX_TURNS})`;
+    pruneThreadHistory(sql, now);
+  });
 }
 
-/**
- * Deletes turns and message mappings older than THREAD_HISTORY_RETENTION_MS.
- * @param sql - Agent SQL surface
- * @param now - Current epoch milliseconds
- * @returns Number of turns still stored
- */
+/** Delete expired turns and mappings, returning the remaining turn count. */
 export function pruneThreadHistory(sql: ThreadSql, now: number): number {
   ensureThreadTables(sql);
   const cutoff = now - THREAD_HISTORY_RETENTION_MS;

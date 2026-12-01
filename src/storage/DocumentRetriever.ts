@@ -4,48 +4,42 @@
  * Document retriever for R2 storage
  *
  * Top-level declarations:
- * - CacheEntry (line 17): Cached document content and expiration metadata
- * - DocumentRetriever (line 22): Retrieve documents from R2 bucket
- * - clearCache (line 34): Clear static document cache for tests
- * - getDocument (line 45): Get document content from R2 storage
+ * - DocumentRetriever: Loads R2 documents and keeps a bounded isolate-local LRU cache
  */
 
 import { StorageConnectionError, StorageNotFoundError, StorageValidationError } from "../errors";
 import { getSafeErrorMetadata, Logger } from "../Logger";
 
-// Retrieve documents from R2 bucket
 interface CacheEntry {
   content: string;
   expiresAt: number;
 }
 
+interface BucketCache {
+  documents: Map<string, CacheEntry>;
+  latestReads: Map<string, symbol>;
+}
+
+/** Reuses recent R2 reads across instances with the same bucket binding. */
 export class DocumentRetriever {
-  // ⚡ Bolt: Cache R2 documents using a static property so that instances
-  // sharing the same isolate (subsequent/concurrent fetch requests)
-  // can reuse already retrieved documents instead of hitting R2.
-  private static documentCache = new Map<string, CacheEntry>();
+  private static bucketCaches = new WeakMap<R2Bucket, BucketCache>();
   private static readonly MAX_CACHE_SIZE = 50; // Limit size to prevent memory leaks (OOM)
   private static readonly CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes TTL to prevent serving stale data
 
-  /** ⚡ Bolt: Expose a way to clear the cache, primarily for testing purposes */
+  /** Clears all bucket caches, primarily for testing. */
   public static clearCache(): void {
-    DocumentRetriever.documentCache.clear();
+    DocumentRetriever.bucketCaches = new WeakMap();
   }
 
-  private logger: Logger;
+  private logger = Logger.getInstance();
 
-  constructor(private r2Bucket: R2Bucket) {
-    this.logger = Logger.getInstance();
-  }
+  constructor(private r2Bucket: R2Bucket) {}
 
   // Get document content from R2 storage
   async getDocument(agentName: string, filename: string): Promise<string> {
     try {
-      this.logger.info("Retrieving document", {
-        agentName,
-      });
+      this.logger.info("Retrieving document", { agentName });
 
-      // Input validation
       if (!agentName || !filename) {
         throw new StorageValidationError("Invalid agent name or filename provided");
       }
@@ -55,25 +49,59 @@ export class DocumentRetriever {
       }
 
       const key = `${agentName}/${filename}`;
+      let bucketCache = DocumentRetriever.bucketCaches.get(this.r2Bucket);
 
-      // ⚡ Bolt: Return cached content if available and not expired to avoid unnecessary R2 reads
-      if (DocumentRetriever.documentCache.has(key)) {
-        // biome-ignore lint/style/noNonNullAssertion: Cache key is verified to exist via .has()
-        const entry = DocumentRetriever.documentCache.get(key)!;
-
-        if (Date.now() < entry.expiresAt) {
-          // Refresh insertion order on hit so eviction is LRU-like rather than FIFO.
-          DocumentRetriever.documentCache.delete(key);
-          DocumentRetriever.documentCache.set(key, entry);
-          this.logger.debug("Document retrieved from cache", { agentName });
-
-          return entry.content;
-        }
-
-        // Cache expired, remove it
-        DocumentRetriever.documentCache.delete(key);
+      if (!bucketCache) {
+        bucketCache = { documents: new Map(), latestReads: new Map() };
+        DocumentRetriever.bucketCaches.set(this.r2Bucket, bucketCache);
       }
 
+      const cache = bucketCache.documents;
+      const cached = cache.get(key);
+
+      if (cached) {
+        // Remove stale entries and move live hits to the back for LRU eviction.
+        cache.delete(key);
+
+        if (Date.now() < cached.expiresAt) {
+          cache.set(key, cached);
+          this.logger.debug("Document retrieved from cache", { agentName });
+
+          return cached.content;
+        }
+      }
+
+      return await this.readDocument(key, agentName, bucketCache);
+    } catch (error) {
+      if (
+        error instanceof StorageValidationError ||
+        error instanceof StorageNotFoundError ||
+        error instanceof StorageConnectionError
+      ) {
+        throw error;
+      }
+
+      this.logger.error("Error retrieving document", {
+        agentName,
+        ...getSafeErrorMetadata(error),
+      });
+      throw new StorageConnectionError(
+        `Failed to retrieve document: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+
+  /** Reads from R2; only the latest miss for a key may populate the cache. */
+  private async readDocument(
+    key: string,
+    agentName: string,
+    bucketCache: BucketCache
+  ): Promise<string> {
+    const { documents, latestReads } = bucketCache;
+    const read = Symbol();
+    latestReads.set(key, read);
+
+    try {
       const object = await this.r2Bucket.get(key);
 
       if (!object) {
@@ -88,47 +116,21 @@ export class DocumentRetriever {
         throw new StorageNotFoundError(`Document is empty: ${key}`);
       }
 
-      // ⚡ Bolt: Store fetched document in static cache.
-      DocumentRetriever.documentCache.set(key, {
-        content,
-        expiresAt: Date.now() + DocumentRetriever.CACHE_TTL_MS,
-      });
+      if (latestReads.get(key) === read) {
+        documents.set(key, { content, expiresAt: Date.now() + DocumentRetriever.CACHE_TTL_MS });
 
-      // Keep cache strictly bounded even when concurrent requests insert around the same time.
-      while (DocumentRetriever.documentCache.size > DocumentRetriever.MAX_CACHE_SIZE) {
-        const oldestKey = DocumentRetriever.documentCache.keys().next().value;
+        if (documents.size > DocumentRetriever.MAX_CACHE_SIZE) {
+          const oldestKey = documents.keys().next().value;
 
-        if (oldestKey === undefined) {
-          break;
+          if (oldestKey !== undefined) documents.delete(oldestKey);
         }
-
-        DocumentRetriever.documentCache.delete(oldestKey);
       }
 
-      this.logger.info("Document retrieved successfully", {
-        agentName,
-        size: content.length,
-      });
+      this.logger.info("Document retrieved successfully", { agentName, size: content.length });
 
       return content;
-    } catch (error) {
-      // Re-throw typed errors
-      if (
-        error instanceof StorageValidationError ||
-        error instanceof StorageNotFoundError ||
-        error instanceof StorageConnectionError
-      ) {
-        throw error;
-      }
-
-      // Handle unexpected errors
-      this.logger.error("Error retrieving document", {
-        agentName,
-        ...getSafeErrorMetadata(error),
-      });
-      throw new StorageConnectionError(
-        `Failed to retrieve document: ${error instanceof Error ? error.message : String(error)}`
-      );
+    } finally {
+      if (latestReads.get(key) === read) latestReads.delete(key);
     }
   }
 }

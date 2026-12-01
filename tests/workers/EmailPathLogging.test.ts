@@ -1,38 +1,33 @@
 /**
- * tests/workers/EmailPathLogging.test.ts
- *
- * Workers tests for the inbound email logging contract: receipt, skip, and terminal outcome
- * lines share one emailRef and never contain addresses, subjects, bodies, or Message-IDs; quoted
- * history is logged as flags, counts, and a fixed failure reason only; the learned Sent: zone as
- * source, offsetMinutes, a found flag, and a fixed reason only
- *
- * Top-level declarations:
- * - LoggedLine: Structured log payload captured from console
- * - LogFieldValue: Field values emitted by Logger payloads
- * - captureLogs: Spies on console methods and collects structured log payloads
- * - expectNoSensitiveContent: Asserts serialized logs omit addresses, subject, body, and Message-ID
- * - getUserAgentStub: Gets a per-sender UserAgent Durable Object stub
- * - getEmailBinding: Gets the UserAgent's structured Email Service binding
- * - createAgentEmail: Builds a mock AgentEmail
+ * tests/workers/EmailPathLogging.test.ts — correlated, redacted inbound email logs.
+ * - LoggedLine / LogFieldValue: Captured log fields.
+ * - captureLogs / runLogged / expectNoSensitiveContent: Capture and check logs without exposing mail.
+ * - createLoggingEmail: Builds the logging fixture with a Worker-assigned ref.
  */
 
 /// <reference types="@cloudflare/vitest-pool-workers/types" />
 
-import { createExecutionContext, reset, runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import type { AgentEmail } from "agents/email";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { AgentCoordinator } from "../../src/agents/AgentCoordinator";
-import { getUserAgentId, type UserAgent } from "../../src/agents/UserAgent";
+import type { UserAgent } from "../../src/agents/UserAgent";
 import { EMAIL_REF_HEADER } from "../../src/email/utils/LogRedaction";
 import worker, { createUserAgentResolver } from "../../src/index";
+import {
+  type AgentEmailOptions,
+  createAgentEmail,
+  createRoutingMessage,
+  mockBindingSend,
+  mockSuccessfulReply,
+  runAsUser,
+} from "./fixtures";
 
 const SENDER = "Luffy.Dhaliwal@forces.gc.ca";
 const SUBJECT = "Secret subject line";
 const BODY = "Private body text about my leave";
 const MESSAGE_ID = "<private-message-id@forces.gc.ca>";
-const DATE_HEADER = "Wed, 28 Oct 2026 17:29:00 +0000";
 const WORKER_EMAIL_REF = "0123456789abcdef";
 const EMAIL_REF_PATTERN = /^[0-9a-f]{16}$/;
 
@@ -43,17 +38,12 @@ afterEach(async () => {
 
 describe("inbound email logging contract", () => {
   it("logs receipt and one skipped outcome when Prime Foo declines a reply", async () => {
-    const stub = getUserAgentStub(SENDER);
-
-    const lines = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const logs = captureLogs();
+    const lines = await runLogged(SENDER, async (instance) => {
       vi.spyOn(AgentCoordinator.prototype, "processWithPrimeFoo").mockResolvedValue({
         shouldRespond: false,
         content: "",
       });
-      await instance.onEmail(createAgentEmail({}));
-
-      return logs;
+      await instance.onEmail(createLoggingEmail({ date: new Date().toUTCString() }));
     });
 
     const emailRef = WORKER_EMAIL_REF;
@@ -77,15 +67,10 @@ describe("inbound email logging contract", () => {
   });
 
   it("logs the auto-reply category and header names without header values", async () => {
-    const stub = getUserAgentStub(SENDER);
-
-    const lines = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const logs = captureLogs();
+    const lines = await runLogged(SENDER, async (instance) => {
       await instance.onEmail(
-        createAgentEmail({ headers: { "Auto-Submitted": "auto-replied secret-value" } })
+        createLoggingEmail({ headers: { "Auto-Submitted": "auto-replied secret-value" } })
       );
-
-      return logs;
     });
 
     const autoReply = lines.find((line) => line.message === "Ignoring auto-reply or bounce email");
@@ -99,15 +84,10 @@ describe("inbound email logging contract", () => {
   });
 
   it("logs the self-loop skip reason", async () => {
-    const stub = getUserAgentStub("agent@caf-gpt.com");
-
-    const lines = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const logs = captureLogs();
+    const lines = await runLogged("agent@caf-gpt.com", async (instance) => {
       await instance.onEmail(
-        createAgentEmail({ envelopeFrom: "agent@caf-gpt.com", from: "agent@caf-gpt.com" })
+        createLoggingEmail({ envelopeFrom: "agent@caf-gpt.com", from: "agent@caf-gpt.com" })
       );
-
-      return logs;
     });
 
     expect(lines.map((line) => line.message)).toContain("Inbound email skipped by self-loop guard");
@@ -115,29 +95,9 @@ describe("inbound email logging contract", () => {
   });
 
   it("logs a replied outcome without model output", async () => {
-    const stub = getUserAgentStub(SENDER);
-
-    const lines = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const logs = captureLogs();
-      vi.spyOn(AgentCoordinator.prototype, "processWithPrimeFoo").mockResolvedValue({
-        shouldRespond: true,
-        content: "<p>Model output that must not be logged</p>",
-      });
-      // SAFETY: schedule is mocked; UserAgent ignores the returned Schedule object.
-      vi.spyOn(instance, "schedule").mockResolvedValue({
-        id: "schedule-1",
-        callback: "runMemoryUpdate",
-        payload: "",
-        type: "delayed",
-        time: 1,
-        delayInSeconds: 1,
-      } as never);
-      vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({
-        messageId: "structured-reply",
-      });
-      await instance.onEmail(createAgentEmail({}));
-
-      return logs;
+    const lines = await runLogged(SENDER, async (instance) => {
+      mockSuccessfulReply(instance, "<p>Model output that must not be logged</p>");
+      await instance.onEmail(createLoggingEmail({}));
     });
 
     expect(lines.at(-1)).toMatchObject({ outcome: "replied", reason: "reply_sent" });
@@ -146,29 +106,9 @@ describe("inbound email logging contract", () => {
   });
 
   it("logs topic diagnostics on the reply-accepted line as booleans only", async () => {
-    const stub = getUserAgentStub(SENDER);
-
-    const lines = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const logs = captureLogs();
-      vi.spyOn(AgentCoordinator.prototype, "processWithPrimeFoo").mockResolvedValue({
-        shouldRespond: true,
-        content: "<p>Reply</p>",
-      });
-      // SAFETY: schedule is mocked; UserAgent ignores the returned Schedule object.
-      vi.spyOn(instance, "schedule").mockResolvedValue({
-        id: "schedule-1",
-        callback: "runMemoryUpdate",
-        payload: "",
-        type: "delayed",
-        time: 1,
-        delayInSeconds: 1,
-      } as never);
-      vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({
-        messageId: "structured-reply",
-      });
-      await instance.onEmail(createAgentEmail({ headers: { "Thread-Topic": SUBJECT } }));
-
-      return logs;
+    const lines = await runLogged(SENDER, async (instance) => {
+      mockSuccessfulReply(instance, "<p>Reply</p>");
+      await instance.onEmail(createLoggingEmail({ headers: { "Thread-Topic": SUBJECT } }));
     });
 
     const accepted = lines.find((line) => line.message === "Inbound email reply accepted");
@@ -182,30 +122,13 @@ describe("inbound email logging contract", () => {
   });
 
   it("logs quoted-history flags and counts on the reply-accepted line, never quote content", async () => {
-    const stub = getUserAgentStub(SENDER);
     const html = `<html><body><p>${BODY}</p><script>alert(1)</script></body></html>`;
 
-    const { lines, sent } = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const { lines, sent } = await runAsUser(SENDER, async (instance) => {
       const logs = captureLogs();
-      vi.spyOn(AgentCoordinator.prototype, "processWithPrimeFoo").mockResolvedValue({
-        shouldRespond: true,
-        content: "<p>Reply</p>",
-      });
-      // SAFETY: schedule is mocked; UserAgent ignores the returned Schedule object.
-      vi.spyOn(instance, "schedule").mockResolvedValue({
-        id: "schedule-1",
-        callback: "runMemoryUpdate",
-        payload: "",
-        type: "delayed",
-        time: 1,
-        delayInSeconds: 1,
-      } as never);
+      const send = mockSuccessfulReply(instance, "<p>Reply</p>");
 
-      const send = vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({
-        messageId: "structured-reply",
-      });
-
-      await instance.onEmail(createAgentEmail({ from: `"Dhaliwal, Luffy" <${SENDER}>`, html }));
+      await instance.onEmail(createLoggingEmail({ from: `"Dhaliwal, Luffy" <${SENDER}>`, html }));
 
       return { lines: logs, sent: send.mock.calls[0][0] };
     });
@@ -231,20 +154,16 @@ describe("inbound email logging contract", () => {
   });
 
   it("logs a fixed quote failure reason and sends the funny error reply when the quote fails", async () => {
-    const stub = getUserAgentStub(SENDER);
-
-    const { lines, sent } = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const { lines, sent } = await runAsUser(SENDER, async (instance) => {
       const logs = captureLogs();
       vi.spyOn(AgentCoordinator.prototype, "processWithPrimeFoo").mockResolvedValue({
         shouldRespond: true,
         content: "<p>Reply that must not go out without its quote</p>",
       });
 
-      const send = vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({
-        messageId: "error-reply",
-      });
+      const send = mockBindingSend(instance, "error-reply");
 
-      await instance.onEmail(createAgentEmail({ omitDate: true }));
+      await instance.onEmail(createLoggingEmail({ date: null }));
 
       return { lines: logs, sent: send.mock.calls.map(([message]) => message) };
     });
@@ -277,8 +196,6 @@ describe("inbound email logging contract", () => {
     ["Wednesday, October 28, 2026 2:30 PM", "quoted_sent_no_record"],
     ["sometime on Wednesday", "quoted_sent_unparseable"],
   ])("logs a fixed Sent zone reason for %j at error level and still replies", async (sentValue, reason) => {
-    const stub = getUserAgentStub(SENDER);
-
     const body = [
       "Thanks",
       "",
@@ -288,21 +205,12 @@ describe("inbound email logging contract", () => {
       `Subject: Re: ${SUBJECT}`,
     ].join("\n");
 
-    const { lines, sent } = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const { lines, sent } = await runAsUser(SENDER, async (instance) => {
       const logs = captureLogs();
-      vi.spyOn(AgentCoordinator.prototype, "processWithPrimeFoo").mockResolvedValue({
-        shouldRespond: true,
-        content: "<p>Reply</p>",
-      });
-      // SAFETY: schedule is mocked; UserAgent ignores the returned Schedule object.
-      vi.spyOn(instance, "schedule").mockResolvedValue({ id: "schedule-1" } as never);
-
-      const send = vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({
-        messageId: "<structured-reply@caf-gpt.com>",
-      });
+      const send = mockSuccessfulReply(instance, "<p>Reply</p>", "<structured-reply@caf-gpt.com>");
 
       await instance.onEmail(
-        createAgentEmail({ body, headers: { "in-reply-to": "<unknown-reply@caf-gpt.com>" } })
+        createLoggingEmail({ body, headers: { "in-reply-to": "<unknown-reply@caf-gpt.com>" } })
       );
 
       return { lines: logs, sent: send.mock.calls.map(([message]) => message) };
@@ -335,8 +243,6 @@ describe("inbound email logging contract", () => {
   });
 
   it("logs only the learned source and offset when the user's quote matches our reply", async () => {
-    const stub = getUserAgentStub(SENDER);
-
     const body = [
       "Merci",
       "",
@@ -346,7 +252,7 @@ describe("inbound email logging contract", () => {
       `Objet : RE: ${SUBJECT}`,
     ].join("\n");
 
-    const lines = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const lines = await runAsUser(SENDER, async (instance) => {
       const { recordReplySentTime } = await import("../../src/agents/utils/SentTimeZone");
       recordReplySentTime(
         instance.sql.bind(instance),
@@ -355,15 +261,9 @@ describe("inbound email logging contract", () => {
         Date.now()
       );
       const logs = captureLogs();
-      vi.spyOn(AgentCoordinator.prototype, "processWithPrimeFoo").mockResolvedValue({
-        shouldRespond: true,
-        content: "<p>Reply</p>",
-      });
-      // SAFETY: schedule is mocked; UserAgent ignores the returned Schedule object.
-      vi.spyOn(instance, "schedule").mockResolvedValue({ id: "schedule-1" } as never);
-      vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({ messageId: "next-reply" });
+      mockSuccessfulReply(instance, "<p>Reply</p>", "next-reply");
       await instance.onEmail(
-        createAgentEmail({ body, headers: { "in-reply-to": "<earlier-reply@caf-gpt.com>" } })
+        createLoggingEmail({ body, headers: { "in-reply-to": "<earlier-reply@caf-gpt.com>" } })
       );
 
       return logs;
@@ -382,19 +282,12 @@ describe("inbound email logging contract", () => {
   });
 
   it("logs an error outcome with the error-reply status and no exception text", async () => {
-    const stub = getUserAgentStub(SENDER);
-
-    const lines = await runInDurableObject(stub, async (instance: UserAgent) => {
-      const logs = captureLogs();
+    const lines = await runLogged(SENDER, async (instance) => {
       vi.spyOn(AgentCoordinator.prototype, "processWithPrimeFoo").mockRejectedValue(
         new Error(`AI failed for ${SENDER}: ${BODY}`)
       );
-      vi.spyOn(getEmailBinding(instance), "send").mockResolvedValue({
-        messageId: "error-reply",
-      });
-      await instance.onEmail(createAgentEmail({}));
-
-      return logs;
+      mockBindingSend(instance, "error-reply");
+      await instance.onEmail(createLoggingEmail({}));
     });
 
     expect(lines.find((line) => line.message === "Email processing failed")).toMatchObject({
@@ -416,20 +309,11 @@ describe("inbound email logging contract", () => {
     const logs = captureLogs();
     const resolver = createUserAgentResolver(env);
     await resolver(
-      {
-        from: SENDER,
-        to: "agent@caf-gpt.com",
-        headers: new Headers({
-          "message-id": MESSAGE_ID,
-          subject: SUBJECT,
-          [EMAIL_REF_HEADER]: WORKER_EMAIL_REF,
-        }),
-        raw: new ReadableStream<Uint8Array>(),
-        rawSize: 0,
-        setReject: vi.fn(),
-        forward: vi.fn(),
-        reply: vi.fn(),
-      },
+      createRoutingMessage(SENDER, {
+        "message-id": MESSAGE_ID,
+        subject: SUBJECT,
+        [EMAIL_REF_HEADER]: WORKER_EMAIL_REF,
+      }),
       env
     );
 
@@ -443,19 +327,17 @@ describe("inbound email logging contract", () => {
   });
 
   it("gives emails without a Message-ID or Worker ref distinct emailRefs, never none", async () => {
-    const stub = getUserAgentStub(SENDER);
-
-    const refs = await runInDurableObject(stub, async (instance: UserAgent) => {
+    const refs = await runAsUser(SENDER, async (instance) => {
       const logs = captureLogs();
 
       const options = {
+        subject: SUBJECT,
+        body: BODY,
         headers: { "Auto-Submitted": "auto-replied" },
-        omitMessageId: true,
-        omitEmailRef: true,
       };
 
-      await instance.onEmail(createAgentEmail(options));
-      await instance.onEmail(createAgentEmail(options));
+      await instance.onEmail(createAgentEmail(SENDER, options));
+      await instance.onEmail(createAgentEmail(SENDER, options));
 
       return logs
         .filter((line) => line.message === "Inbound email outcome")
@@ -471,28 +353,20 @@ describe("inbound email logging contract", () => {
   it("assigns one Worker emailRef per message and overwrites a sender-supplied ref header", async () => {
     const logs = captureLogs();
     const spoofedRef = "ffffffffffffffff";
-    const setReject = vi.fn();
-    await worker.email(
-      {
-        from: "outsider.person@example.com",
-        to: "agent@caf-gpt.com",
-        headers: new Headers({ "message-id": MESSAGE_ID, [EMAIL_REF_HEADER]: spoofedRef }),
-        raw: new ReadableStream<Uint8Array>(),
-        rawSize: 0,
-        setReject,
-        forward: vi.fn(),
-        reply: vi.fn(),
-      },
-      env,
-      createExecutionContext()
-    );
+
+    const message = createRoutingMessage("outsider.person@example.com", {
+      "message-id": MESSAGE_ID,
+      [EMAIL_REF_HEADER]: spoofedRef,
+    });
+
+    await worker.email(message, env, createExecutionContext());
 
     const ignored = logs.find((line) => line.message === "Email ignored - sender not authorized");
     const rejected = logs.find((line) => line.message === "Email rejected - no UserAgent route");
     expect(ignored?.emailRef).toMatch(EMAIL_REF_PATTERN);
     expect(ignored?.emailRef).not.toBe(spoofedRef);
     expect(rejected?.emailRef).toBe(ignored?.emailRef);
-    expect(setReject).toHaveBeenCalledOnce();
+    expect(message.setReject).toHaveBeenCalledOnce();
     expect(JSON.stringify(logs)).not.toContain("outsider.person");
   });
 
@@ -500,16 +374,7 @@ describe("inbound email logging contract", () => {
     const logs = captureLogs();
     const resolver = createUserAgentResolver(env);
     await resolver(
-      {
-        from: "outsider.person@example.com",
-        to: "agent@caf-gpt.com",
-        headers: new Headers({ "message-id": MESSAGE_ID }),
-        raw: new ReadableStream<Uint8Array>(),
-        rawSize: 0,
-        setReject: vi.fn(),
-        forward: vi.fn(),
-        reply: vi.fn(),
-      },
+      createRoutingMessage("outsider.person@example.com", { "message-id": MESSAGE_ID }),
       env
     );
 
@@ -543,90 +408,43 @@ function captureLogs(): LoggedLine[] {
   return lines;
 }
 
+/** Captures the logs emitted by an action within a sender's Durable Object. */
+function runLogged(sender: string, action: (instance: UserAgent) => Promise<void>) {
+  return runAsUser(sender, async (instance) => {
+    const logs = captureLogs();
+    await action(instance);
+
+    return logs;
+  });
+}
+
 /** Asserts serialized logs omit the sender address, subject, body, and Message-ID. */
 function expectNoSensitiveContent(lines: LoggedLine[]): void {
   const serialized = JSON.stringify(lines).toLowerCase();
-  expect(serialized).not.toContain(SENDER.toLowerCase());
-  expect(serialized).not.toContain("luffy");
-  expect(serialized).not.toContain(SUBJECT.toLowerCase());
-  expect(serialized).not.toContain(BODY.toLowerCase());
-  expect(serialized).not.toContain("private-message-id");
-  expect(serialized).not.toContain("agent@caf-gpt.com");
+
+  for (const secret of [
+    SENDER,
+    "luffy",
+    SUBJECT,
+    BODY,
+    "private-message-id",
+    "agent@caf-gpt.com",
+  ]) {
+    expect(serialized).not.toContain(secret.toLowerCase());
+  }
 }
 
-/** Gets a per-sender UserAgent Durable Object stub. */
-function getUserAgentStub(senderEmail: string) {
-  return env.UserAgent.get(env.UserAgent.idFromName(getUserAgentId(senderEmail)));
-}
+/** Builds the logging suite's inbound fixture from the shared MIME builder. */
+function createLoggingEmail(fields: Partial<AgentEmailOptions> = {}) {
+  const email = createAgentEmail(SENDER, {
+    subject: SUBJECT,
+    body: BODY,
+    messageId: MESSAGE_ID,
+    ...fields,
+  });
 
-/** Gets the structured Email Service binding held by a UserAgent instance. */
-function getEmailBinding(instance: UserAgent): Env["EMAIL"] {
-  // SAFETY: UserAgent extends Agent, which stores the Worker env on the protected env field.
-  const runtimeAccess = instance as UserAgent & { env: Env };
+  // The Worker adds this header to the SDK envelope, not the raw MIME.
+  email.headers.set(EMAIL_REF_HEADER, WORKER_EMAIL_REF);
 
-  return runtimeAccess.env.EMAIL;
-}
-
-/** Builds a mock AgentEmail as routed by the Worker (with its emailRef header) from an authorized sender. */
-function createAgentEmail(options: {
-  envelopeFrom?: string;
-  from?: string;
-  headers?: Record<string, string>;
-  omitMessageId?: boolean;
-  omitEmailRef?: boolean;
-  omitDate?: boolean;
-  html?: string;
-  body?: string;
-}): AgentEmail {
-  const from = options.from ?? SENDER;
-  const extraHeaders = Object.entries(options.headers ?? {}).map(([k, v]) => `${k}: ${v}`);
-
-  const raw = [
-    `From: ${from}`,
-    "To: agent@caf-gpt.com",
-    `Subject: ${SUBJECT}`,
-    ...(options.omitMessageId ? [] : [`Message-ID: ${MESSAGE_ID}`]),
-    ...(options.omitDate ? [] : [`Date: ${DATE_HEADER}`]),
-    ...extraHeaders,
-    ...(options.html
-      ? [
-          'Content-Type: multipart/alternative; boundary="b1"',
-          "",
-          "--b1",
-          "Content-Type: text/plain; charset=utf-8",
-          "",
-          BODY,
-          "--b1",
-          "Content-Type: text/html; charset=utf-8",
-          "",
-          options.html,
-          "--b1--",
-        ]
-      : ["Content-Type: text/plain; charset=utf-8", "", options.body ?? BODY]),
-  ].join("\r\n");
-
-  const headers = new Headers({ from, to: "agent@caf-gpt.com", subject: SUBJECT });
-
-  if (!options.omitMessageId) {
-    headers.set("message-id", MESSAGE_ID);
-  }
-
-  if (!options.omitEmailRef) {
-    headers.set(EMAIL_REF_HEADER, WORKER_EMAIL_REF);
-  }
-
-  for (const [name, value] of Object.entries(options.headers ?? {})) {
-    headers.set(name, value);
-  }
-
-  return {
-    from: options.envelopeFrom ?? SENDER,
-    to: "agent@caf-gpt.com",
-    headers,
-    rawSize: raw.length,
-    getRaw: vi.fn(async () => new TextEncoder().encode(raw)),
-    setReject: vi.fn(),
-    forward: vi.fn(),
-    reply: vi.fn(async () => ({ messageId: "mock-reply" })),
-  };
+  return email;
 }

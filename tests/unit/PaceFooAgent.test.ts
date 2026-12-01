@@ -19,17 +19,8 @@ import { createConfig } from "../../src/config";
 
 const mockGenerateText = vi.fn();
 
-function setMockLLMResponse(response: string) {
-  mockGenerateText.mockResolvedValueOnce({ text: response });
-}
-
-function setMockLLMError(message: string) {
-  mockGenerateText.mockRejectedValueOnce(new Error(message));
-}
-
 describe("PaceFooAgent", () => {
   let agent: PaceFooAgent;
-  let mockEnv: ReturnType<typeof createMockEnv>;
   let mockBucket: MockR2Bucket;
 
   beforeEach(() => {
@@ -40,7 +31,7 @@ describe("PaceFooAgent", () => {
     });
 
     mockBucket = new MockR2Bucket();
-    mockEnv = Object.assign(createMockEnv(), { R2_BUCKET: mockBucket });
+    const mockEnv = Object.assign(createMockEnv(), { R2_BUCKET: mockBucket });
     const config = createConfig(mockEnv);
 
     mockBucket.seed(
@@ -81,117 +72,72 @@ Cpl Jones showed initiative by completing additional training.`
     agent = new PaceFooAgent(mockEnv, config, { generateText: mockGenerateText });
   });
 
-  it("should generate feedback note for CPL rank", async () => {
-    const mockResponse = `## Feedback Note for CPL
-
-**Member:** Cpl Test
-**Competency:** Leadership - Initiative
-
-Cpl Test demonstrated exceptional initiative during the training exercise by volunteering to lead the logistics team.`;
-
-    setMockLLMResponse(mockResponse);
-
-    const result = await agent.generateNote(
+  it.each([
+    [
       "cpl",
-      "Cpl Test volunteered to lead the logistics team during training"
-    );
+      "Cpl Test volunteered to lead the logistics team during training",
+      "Cpl Test demonstrated exceptional initiative during the training exercise by volunteering to lead the logistics team.",
+      "initiative",
+    ],
+    [
+      "mcpl",
+      "MCpl Leader supervised the team during field exercise",
+      "MCpl Leader effectively supervised the team during the field exercise.",
+      "supervised",
+    ],
+  ])("generates a feedback note for %s", async (rank, context, body, snippet) => {
+    const uppercaseRank = rank.toUpperCase();
+    mockGenerateText.mockResolvedValueOnce({
+      text: `## Feedback Note for ${uppercaseRank}\n\n${body}`,
+    });
 
+    const result = await agent.generateNote(rank, context);
     expect(result).toContain("Feedback Note");
-    expect(result).toContain("CPL");
-    expect(result).toContain("initiative");
-
+    expect(result).toContain(uppercaseRank);
+    expect(result).toContain(snippet);
     expect(mockGenerateText).toHaveBeenCalled();
   });
 
-  it("should generate feedback note for MCPL rank", async () => {
-    const mockResponse = `## Feedback Note for MCPL
-
-**Member:** MCpl Leader
-**Competency:** Leadership - Supervision
-
-MCpl Leader effectively supervised the team during the field exercise.`;
-
-    setMockLLMResponse(mockResponse);
-
-    const result = await agent.generateNote(
-      "mcpl",
-      "MCpl Leader supervised the team during field exercise"
-    );
-
-    expect(result).toContain("Feedback Note");
-    expect(result).toContain("MCPL");
-    expect(result).toContain("supervised");
-  });
-
-  it("should reject unknown ranks before generation", async () => {
+  it("rejects unknown ranks before generation", async () => {
     await expect(agent.generateNote("unknown_rank", "Some context")).rejects.toThrow(
       "Unknown rank"
     );
     expect(mockGenerateText).not.toHaveBeenCalled();
   });
 
-  it("should reject empty context", async () => {
-    await expect(agent.generateNote("cpl", "")).rejects.toThrow("Empty context");
+  it.each(["", "   \n\t  "])("rejects blank context (%j)", async (context) => {
+    await expect(agent.generateNote("cpl", context)).rejects.toThrow("Empty context");
   });
 
-  it("should reject whitespace-only context", async () => {
-    await expect(agent.generateNote("cpl", "   \n\t  ")).rejects.toThrow("Empty context");
-  });
-
-  it("should handle missing competencies document", async () => {
-    mockBucket.clear();
+  it.each(["cpl.md", "examples.md"])("rejects missing %s", async (file) => {
+    await mockBucket.delete(`paceNote/${file}`);
 
     await expect(agent.generateNote("cpl", "Test context")).rejects.toThrow("Document not found");
   });
 
-  it("should handle missing examples document", async () => {
-    await mockBucket.delete("paceNote/examples.md");
-
-    await expect(agent.generateNote("cpl", "Test context")).rejects.toThrow("Document not found");
-  });
-
-  it("should handle LLM API errors", async () => {
-    setMockLLMError("API Error");
+  it.each(["API Error", "Network error"])("classifies %s", async (error) => {
+    mockGenerateText.mockRejectedValueOnce(new Error(error));
 
     await expect(agent.generateNote("cpl", "Test context")).rejects.toThrow("AI SDK call failed");
   });
 
-  it("should handle network errors", async () => {
-    setMockLLMError("Network error");
-
-    await expect(agent.generateNote("cpl", "Test context")).rejects.toThrow("AI SDK call failed");
-  });
-
-  it("should convert rank to uppercase in prompt", async () => {
+  it("renders uppercase rank, competencies and examples in the prompt", async () => {
     mockGenerateText.mockResolvedValueOnce({ text: "Note" });
-
     await agent.generateNote("cpl", "Test context");
 
     expect(mockGenerateText).toHaveBeenCalledTimes(1);
-    const callArgs = mockGenerateText.mock.calls[0][0];
-    expect(callArgs.system).toContain("CPL");
+    const system = mockGenerateText.mock.calls[0][0].system;
+    expect(system).toContain("CPL");
+    expect(system).toContain("Leadership");
+    expect(system).toContain("Technical Skills");
+    expect(system).toContain("Example Feedback Notes");
   });
 
-  it("should include competencies and examples in prompt", async () => {
-    mockGenerateText.mockResolvedValueOnce({ text: "Note" });
+  it("handles rank case insensitively", async () => {
+    mockGenerateText.mockResolvedValueOnce({ text: "Feedback note" });
 
-    await agent.generateNote("cpl", "Test context");
-
-    expect(mockGenerateText).toHaveBeenCalledTimes(1);
-    const callArgs = mockGenerateText.mock.calls[0][0];
-    expect(callArgs.system).toContain("Leadership");
-    expect(callArgs.system).toContain("Technical Skills");
-    expect(callArgs.system).toContain("Example Feedback Notes");
-  });
-
-  it("should handle case-insensitive rank matching", async () => {
-    setMockLLMResponse("Feedback note");
-
-    const ranks = ["CPL", "Cpl", "cpl", "CpL"];
-
-    for (const rank of ranks) {
-      const result = await agent.generateNote(rank, "Test context");
-      expect(result).toBeTruthy();
+    for (const rank of ["CPL", "Cpl", "cpl", "CpL"]) {
+      expect(await agent.generateNote(rank, "Test context")).toBeTruthy();
     }
   });
 });

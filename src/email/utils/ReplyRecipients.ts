@@ -6,6 +6,8 @@
  * Top-level declarations:
  * - ResolvedReplyRecipients: Ordered primary and carbon-copy recipients
  * - resolveReplyRecipients: Selects and filters reply-all recipients
+ * - collectRecipients: Normalizes, filters and deduplicates candidate mailboxes in order
+ * - isServiceAddress: Checks a mailbox against the service domain and configured identities
  * - isAuthorizedEmailAddress: Checks an address against the inbound authorization policy
  */
 
@@ -36,7 +38,12 @@ export function resolveReplyRecipients(
     })
   );
 
-  const to = collectPrimaryRecipients(email, selfAddresses);
+  const replyTo = collectRecipients(email.replyTo, selfAddresses);
+  const to = replyTo.length > 0 ? replyTo : collectRecipients([email.from], selfAddresses);
+
+  if (to.length === 0) {
+    throw new EmailValidationError("Successful reply requires a valid non-service mailbox");
+  }
 
   const excluded = new Set([
     ...to,
@@ -44,25 +51,7 @@ export function resolveReplyRecipients(
     normalizeEmailAddress(email.from),
   ]);
 
-  const seen = new Set<string>();
-  const cc: string[] = [];
-
-  for (const candidate of [...email.to, ...email.cc]) {
-    const normalized = normalizeEmailAddress(candidate);
-
-    if (
-      !normalized ||
-      !isValidEmailAddress(normalized) ||
-      isServiceAddress(normalized, selfAddresses) ||
-      excluded.has(normalized) ||
-      seen.has(normalized)
-    ) {
-      continue;
-    }
-
-    seen.add(normalized);
-    cc.push(normalized);
-  }
+  const cc = collectRecipients([...email.to, ...email.cc], selfAddresses, excluded);
 
   if (to.length + cc.length > MAX_TOTAL_RECIPIENTS) {
     throw new EmailValidationError(
@@ -99,27 +88,13 @@ export function isAuthorizedEmailAddress(
   );
 }
 
-/** Collects unique valid Reply-To recipients and falls back to the RFC From mailbox. */
-function collectPrimaryRecipients(email: ParsedEmailData, selfAddresses: Set<string>): string[] {
-  const replyTo = collectUniqueValidAddresses(email.replyTo, selfAddresses);
-
-  if (replyTo.length > 0) {
-    return replyTo;
-  }
-
-  const from = collectUniqueValidAddresses([email.from], selfAddresses);
-
-  if (from.length === 0) {
-    throw new EmailValidationError("Successful reply requires a valid non-service mailbox");
-  }
-
-  return from;
-}
-
-/** Normalizes and filters a mailbox list while preserving first occurrence order. */
-function collectUniqueValidAddresses(candidates: string[], selfAddresses: Set<string>): string[] {
+/** Returns valid, non-service mailboxes once each, preserving order and honoring exclusions. */
+function collectRecipients(
+  candidates: string[],
+  selfAddresses: Set<string>,
+  seen = new Set<string>()
+): string[] {
   const addresses: string[] = [];
-  const seen = new Set<string>();
 
   for (const candidate of candidates) {
     const normalized = normalizeEmailAddress(candidate);

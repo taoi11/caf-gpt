@@ -9,7 +9,7 @@
  * - buildOutlookThreadHeaders suite: Verifies header selection and topic fallback
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildChildThreadIndex,
   buildOutlookThreadHeaders,
@@ -88,12 +88,17 @@ describe("buildChildThreadIndex", () => {
     expect(bytes.slice(27)).toEqual([0, 0, 0, 0, 7]);
   });
 
-  it("reconstructs the legacy Outlook 2007-2019 header time instead of clamping to zero", () => {
-    const parent = buildParentIndex(PARENT_MS, [], true);
-    const nowMs = PARENT_MS + 60 * 60 * 1000;
+  const hourMs = 60 * 60 * 1000;
+  const highByteRolloverMs = Number(((1n << 57n) - FILETIME_UNIX_EPOCH_OFFSET) / 10000n);
+
+  it.each([
+    ["normally", PARENT_MS, PARENT_MS + hourMs],
+    ["across high-byte rollover", highByteRolloverMs - hourMs, highByteRolloverMs + hourMs],
+  ])("reconstructs the legacy Outlook 2007-2019 header time %s", (_label, parentMs, nowMs) => {
+    const parent = buildParentIndex(parentMs, [], true);
     const bytes = decode(buildChildThreadIndex(parent, nowMs, 0));
     const level = ((bytes[22] << 24) | (bytes[23] << 16) | (bytes[24] << 8) | bytes[25]) >>> 0;
-    const filetime = BigInt(PARENT_MS) * 10000n + FILETIME_UNIX_EPOCH_OFFSET;
+    const filetime = BigInt(parentMs) * 10000n + FILETIME_UNIX_EPOCH_OFFSET;
     const legacyHeaderTime = (filetime >> 16n) << 16n;
     const now = BigInt(nowMs) * 10000n + FILETIME_UNIX_EPOCH_OFFSET;
 
@@ -108,6 +113,18 @@ describe("buildChildThreadIndex", () => {
 
     expect(bytes.slice(0, 27)).toEqual(decode(parent));
     expect(bytes).toHaveLength(32);
+  });
+
+  it("rejects a parent when base64 decoding throws", () => {
+    const decodeBase64 = vi.spyOn(globalThis, "atob").mockImplementationOnce(() => {
+      throw new DOMException("Invalid base64", "InvalidCharacterError");
+    });
+
+    try {
+      expect(buildChildThreadIndex(buildParentIndex(PARENT_MS), PARENT_MS, 0)).toBeUndefined();
+    } finally {
+      decodeBase64.mockRestore();
+    }
   });
 
   it.each([

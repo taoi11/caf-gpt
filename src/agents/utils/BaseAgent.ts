@@ -7,16 +7,23 @@
  * - BaseAgentDependencies: Injectable model and generation functions for BaseAgent workflows
  * - CreateModelDependencies: Injectable provider factories for model construction
  * - BaseAgent: Base agent with AI SDK integration and template-based prompts
- * - isOpenAIResponsesModel: Checks if a model uses the OpenAI Responses provider
  * - createModel: Routes Workers AI, OpenRouter or OpenAI Responses models through AI Gateway
  * - createProviderOptions: Creates model-specific provider options
- * - callLangChain: Plain-text model call used by one-call sub-agents
+ * - stopOnToolError: Stops a generation loop after a tool failure
+ * - getProviderError: Gets the last provider failure when AI SDK retries wrap it
+ * - isModelTimeout: Detects AI SDK and platform abort or timeout errors
  */
 
 import { createOpenAI } from "@ai-sdk/openai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
-import type { LanguageModel } from "ai";
-import { generateText } from "ai";
+import {
+  APICallError,
+  generateText,
+  type LanguageModel,
+  RetryError,
+  type StepResult,
+  type ToolSet,
+} from "ai";
 import { createWorkersAI } from "workers-ai-provider";
 import { createGatewayFetch } from "workers-ai-provider/gateway";
 import type { AppConfig } from "../../config";
@@ -33,11 +40,7 @@ interface LLMCallParams {
   maxOutputTokens: number;
 }
 
-type JsonValue = string | number | boolean | null | JsonValue[] | JsonObject;
-
-type JsonObject = { [key: string]: JsonValue | undefined };
-
-type ModelProviderOptions = Record<string, JsonObject>;
+type ModelProviderOptions = NonNullable<Parameters<typeof generateText>[0]["providerOptions"]>;
 
 // Injectable provider factories used to construct an OpenAI Responses model.
 export interface CreateModelDependencies {
@@ -57,19 +60,6 @@ const OPENAI_MODEL_PREFIX = "openai/";
 const OPENROUTER_MODEL_PREFIX = "openrouter/";
 const GPT_56_MODEL_PREFIX = "openai/gpt-5.6-";
 
-const OPENAI_RESPONSES_OPTIONS = {
-  openai: {
-    forceReasoning: true,
-    reasoningEffort: "high",
-    store: false,
-  },
-} as const satisfies ModelProviderOptions;
-
-// Checks whether a model uses the OpenAI Responses provider through AI Gateway.
-function isOpenAIResponsesModel(model: string): boolean {
-  return model.startsWith(GPT_56_MODEL_PREFIX);
-}
-
 /** Creates model-specific reasoning and storage options for AI SDK calls. */
 export function createProviderOptions(model: string): ModelProviderOptions | undefined {
   if (model === "@cf/zai-org/glm-5.3") {
@@ -80,7 +70,9 @@ export function createProviderOptions(model: string): ModelProviderOptions | und
     return { openrouter: { reasoning: { effort: "high" } } };
   }
 
-  return isOpenAIResponsesModel(model) ? OPENAI_RESPONSES_OPTIONS : undefined;
+  return model.startsWith(GPT_56_MODEL_PREFIX)
+    ? { openai: { forceReasoning: true, reasoningEffort: "high", store: false } }
+    : undefined;
 }
 
 /**
@@ -130,9 +122,47 @@ export function createModel(
   return openai.responses(modelId);
 }
 
+/** Stops after the first failed tool step so the model cannot retry the failed call. */
+export function stopOnToolError<Tools extends ToolSet>({
+  steps,
+}: {
+  steps: Array<StepResult<Tools>>;
+}): boolean {
+  return steps.at(-1)?.content.some((part) => part.type === "tool-error") ?? false;
+}
+
+/** Gets the underlying provider failure after the AI SDK's retry handling. */
+export function getProviderError<Thrown>(error: Thrown): Error | DOMException | undefined {
+  const failure = RetryError.isInstance(error) ? error.lastError : error;
+
+  if (
+    APICallError.isInstance(failure) ||
+    failure instanceof Error ||
+    failure instanceof DOMException
+  ) {
+    return failure;
+  }
+}
+
+/** Recognizes SDK/platform cancellation names and upstream HTTP timeout statuses. */
+export function isModelTimeout<Thrown>(error: Thrown): boolean {
+  const failure = getProviderError(error);
+  const apiError = APICallError.isInstance(failure) ? failure : undefined;
+
+  if (apiError?.statusCode === 408 || apiError?.statusCode === 504) return true;
+
+  return [failure, apiError?.cause].some(
+    (candidate) =>
+      (candidate instanceof Error || candidate instanceof DOMException) &&
+      (candidate.name === "TimeoutError" ||
+        candidate.name === "AbortError" ||
+        candidate.name === "ResponseAborted")
+  );
+}
+
+/** Shares model, prompt and document access among the agents. */
 export abstract class BaseAgent {
-  protected logger: Logger;
-  protected config: AppConfig;
+  protected logger = Logger.getInstance();
   protected promptManager: PromptManager;
   protected docRetriever: DocumentRetriever;
   protected dependencies: BaseAgentDependencies;
@@ -140,18 +170,12 @@ export abstract class BaseAgent {
 
   constructor(
     protected env: Env,
-    config: AppConfig,
+    protected config: AppConfig,
     dependencies: Partial<BaseAgentDependencies> = {}
   ) {
-    this.config = config;
-    this.logger = Logger.getInstance();
     this.promptManager = new PromptManager(env.ASSETS);
     this.docRetriever = new DocumentRetriever(env.R2_BUCKET);
-    this.dependencies = {
-      createModel,
-      generateText,
-      ...dependencies,
-    };
+    this.dependencies = { createModel, generateText, ...dependencies };
   }
 
   protected getCachedModel(model: string): LanguageModel {
@@ -183,13 +207,14 @@ export abstract class BaseAgent {
         prompt: rendered.user,
         temperature: params.temperature,
         maxOutputTokens: params.maxOutputTokens,
+        ...(providerOptions && { providerOptions }),
       };
 
-      if (providerOptions) {
-        Object.assign(generationOptions, { providerOptions });
-      }
-
       const result = await this.dependencies.generateText(generationOptions);
+
+      if (result.finishReason === "length") {
+        throw new AgentValidationError("AI SDK truncated the answer at the output token limit");
+      }
 
       if (!result.text || result.text.trim().length === 0) {
         throw new AgentValidationError("AI SDK returned empty content");
@@ -208,8 +233,8 @@ export abstract class BaseAgent {
 
       const errorMessage = error instanceof Error ? error.message : String(error);
 
-      if (errorMessage.includes("timeout") || errorMessage.includes("timed out")) {
-        throw new AgentTimeoutError(`AI SDK call timed out: ${errorMessage}`);
+      if (isModelTimeout(error) || /timeout|timed out/i.test(errorMessage)) {
+        throw new AgentTimeoutError("AI SDK call timed out or was aborted");
       }
 
       throw new AgentAPIError(`AI SDK call failed: ${errorMessage}`);

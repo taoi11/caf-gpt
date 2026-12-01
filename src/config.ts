@@ -66,20 +66,18 @@ export interface AppConfig {
 
 /** Creates configuration from code-reviewed policy with explicit test overrides. */
 export function createConfig(_env?: Env, overrides?: Partial<AppConfig>): AppConfig {
-  const llmOverride = overrides?.llm;
-
   const authorization = overrides?.authorization ?? {
     authorizedDomains: [...STATIC_AUTHORIZATION_POLICY.authorizedDomains],
     authorizedEmails: [...STATIC_AUTHORIZATION_POLICY.authorizedEmails],
   };
 
   const defaultModels = {
-    primeFoo: ORCHESTRATOR_CONFIG,
-    leaveFoo: SPECIALIST_CONFIG,
-    paceFoo: SPECIALIST_CONFIG,
-    doadFoo: SPECIALIST_CONFIG,
-    qroFoo: SPECIALIST_CONFIG,
-    memoryFoo: SPECIALIST_CONFIG,
+    primeFoo: { ...ORCHESTRATOR_CONFIG },
+    leaveFoo: { ...SPECIALIST_CONFIG },
+    paceFoo: { ...SPECIALIST_CONFIG },
+    doadFoo: { ...SPECIALIST_CONFIG },
+    qroFoo: { ...SPECIALIST_CONFIG },
+    memoryFoo: { ...SPECIALIST_CONFIG },
   };
 
   return {
@@ -88,8 +86,6 @@ export function createConfig(_env?: Env, overrides?: Partial<AppConfig>): AppCon
       monitoredAddresses: ["agent@caf-gpt.com", "pacenote@caf-gpt.com"],
     },
     authorization,
-    llm: {
-      models: llmOverride?.models ?? defaultModels,
-    },
+    llm: { models: overrides?.llm?.models ?? defaultModels },
   };
 }

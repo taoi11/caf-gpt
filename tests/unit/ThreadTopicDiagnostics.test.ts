@@ -8,7 +8,7 @@
  * - describeThreadTopic suite: Verifies presence/match booleans and that no values leak
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { describeThreadTopic, hasSubjectTag } from "../../src/email/utils/ThreadTopicDiagnostics";
 
 describe("hasSubjectTag", () => {
@@ -81,6 +81,22 @@ describe("describeThreadTopic", () => {
     expect(
       describeThreadTopic({ "thread-topic": "=?UTF-8?B?***?=" }, "Re: Leave request")
     ).toStrictEqual({ threadTopicPresent: true, threadTopicMatches: false, subjectHasTag: false });
+  });
+
+  it("retains the raw topic when encoded-word decoding throws", () => {
+    const topic = "=?UTF-8?Q?Cong=C3=A9_annuel?=";
+
+    const decoder = vi.spyOn(TextDecoder.prototype, "decode").mockImplementationOnce(() => {
+      throw new Error("decoder failed");
+    });
+
+    try {
+      expect(
+        describeThreadTopic({ "thread-topic": topic }, `Re: ${topic}`).threadTopicMatches
+      ).toBe(true);
+    } finally {
+      decoder.mockRestore();
+    }
   });
 
   it("matches when a prepended gateway tag leaves the topic as the subject's tail", () => {

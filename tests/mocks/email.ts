@@ -9,8 +9,9 @@
 
 import type { ParsedEmailData } from "../../src/email/types";
 
+/** Builds a parsed email fixture with per-test overrides. */
 export function createMockParsedEmail(overrides?: Partial<ParsedEmailData>): ParsedEmailData {
-  const defaults: ParsedEmailData = {
+  return {
     envelopeFrom: "test@forces.gc.ca",
     envelopeTo: "agent@caf-gpt.com",
     from: "test@forces.gc.ca",
@@ -24,7 +25,6 @@ export function createMockParsedEmail(overrides?: Partial<ParsedEmailData>): Par
     messageId: "<test-123@forces.gc.ca>",
     references: "",
     date: new Date("2024-12-18T12:00:00-05:00"),
+    ...overrides,
   };
-
-  return { ...defaults, ...overrides };
 }

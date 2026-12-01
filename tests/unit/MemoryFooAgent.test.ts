@@ -1,14 +1,9 @@
 /**
  * tests/unit/MemoryFooAgent.test.ts
- *
- * Unit tests for MemoryFooAgent - memory update functionality
- *
- * Tests:
- * - Memory update with new information
- * - Memory unchanged response handling
- * - Input validation
- * - Error handling
- * - Multi-step oversize repair loop
+ * Memory decisions, input validation, and the real SDK's oversize repair loop.
+ * - parseMemoryToolInput / setMockMemoryToolCall: Drive a validated decision in scripted tests
+ * - toolCallResult: Build a real SDK step containing a memory tool call
+ * - createRealLoopAgent: Wire a mock model to the real SDK
  */
 
 import { generateText } from "ai";
@@ -32,6 +27,7 @@ const MOCK_USAGE = {
   outputTokens: { total: 20, text: 20, reasoning: undefined },
 };
 
+/** Parse a scripted decision with the same schema the SDK uses. */
 function parseMemoryToolInput(toolName: string, input: MemoryToolInput) {
   if (toolName === "update_memory") {
     return MemoryUpdateToolInputSchema.parse(input);
@@ -46,6 +42,7 @@ function parseMemoryToolInput(toolName: string, input: MemoryToolInput) {
 
 type MemoryToolExecute = (input: MemoryToolInput) => Promise<string>;
 
+/** Execute a scripted decision on the configured memory tools. */
 function setMockMemoryToolCall(toolName: string, input: MemoryToolInput = {}) {
   mockGenerateText.mockImplementationOnce(
     async (options: { tools: Record<string, { execute?: MemoryToolExecute }> }) => {
@@ -63,10 +60,7 @@ function setMockMemoryToolCall(toolName: string, input: MemoryToolInput = {}) {
   );
 }
 
-function setMockLLMError(message: string) {
-  mockGenerateText.mockRejectedValueOnce(new Error(message));
-}
-
+/** Build one model step with a memory tool call. */
 function toolCallResult(toolName: string, input: MemoryToolInput, toolCallId: string) {
   return {
     warnings: [],
@@ -84,6 +78,7 @@ function toolCallResult(toolName: string, input: MemoryToolInput, toolCallId: st
   };
 }
 
+/** Use the real SDK with a model that returns fixture steps. */
 function createRealLoopAgent(
   mockEnv: ReturnType<typeof createMockEnv>,
   model: MockLanguageModelV3
@@ -216,6 +211,39 @@ describe("MemoryFooAgent", () => {
     expect(run).toHaveBeenCalledOnce();
   });
 
+  it("rejects a valid memory update mixed with an unsupported tool in the same SDK step", async () => {
+    const valid = toolCallResult("update_memory", { content: "New narrative" }, "update");
+    const unknown = toolCallResult("unregistered_memory_tool", {}, "unknown");
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => ({ ...valid, content: [...valid.content, ...unknown.content] }),
+    });
+
+    const realAgent = createRealLoopAgent(mockEnv, model);
+
+    await expect(
+      realAgent.updateMemory("Original narrative", "Question", "Answer")
+    ).rejects.toThrow("unsupported tool");
+    expect(model.doGenerateCalls).toHaveLength(1);
+  });
+
+  it.each([
+    ["update_memory", { content: " \n\t " }, MemoryUpdateToolInputSchema],
+    ["leave_memory_unchanged", { content: "New narrative" }, MemoryUnchangedToolInputSchema],
+  ])("rejects invalid %s input at the schema and never returns a decision", async (name, input, schema) => {
+    expect(schema.safeParse(input).success).toBe(false);
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => toolCallResult(name, input, crypto.randomUUID()),
+    });
+
+    const realAgent = createRealLoopAgent(mockEnv, model);
+
+    await expect(
+      realAgent.updateMemory("Original narrative", "Question", "Answer")
+    ).rejects.toThrow("did not complete a recognized memory tool");
+  });
+
   it("rejects oversize then valid memory tool calls in one real SDK step", async () => {
     const first = toolCallResult("update_memory", { content: "x".repeat(8001) }, "oversize");
     const second = toolCallResult("leave_memory_unchanged", {}, "unchanged");
@@ -234,28 +262,17 @@ describe("MemoryFooAgent", () => {
     );
   });
 
-  it("should reject empty user email", async () => {
-    const result = await agent.updateMemory("Memory", "", "Reply");
-
-    expect(result.updated).toBe(false);
-    expect(mockGenerateText).not.toHaveBeenCalled();
-  });
-
-  it("should reject whitespace-only email context", async () => {
-    const result = await agent.updateMemory("Memory", "   \n\t  ", "Reply");
-
-    expect(result.updated).toBe(false);
-  });
-
-  it("should reject empty agent reply", async () => {
-    const result = await agent.updateMemory("Memory", "User email content", "");
-
-    expect(result.updated).toBe(false);
+  it.each([
+    ["empty email", "", "Reply"],
+    ["blank email", "   \n\t  ", "Reply"],
+    ["empty reply", "User email content", ""],
+  ])("skips memory analysis on %s", async (_scenario, email, reply) => {
+    expect((await agent.updateMemory("Memory", email, reply)).updated).toBe(false);
     expect(mockGenerateText).not.toHaveBeenCalled();
   });
 
   it("should handle LLM API errors gracefully", async () => {
-    setMockLLMError("API Error");
+    mockGenerateText.mockRejectedValueOnce(new Error("API Error"));
 
     await expect(agent.updateMemory("Memory", "Question", "Answer")).rejects.toThrow("API Error");
   });
@@ -301,45 +318,28 @@ Paragraph 3: Currently focused on deployment preparation.`;
     expect(capturedContent).toContain("No prior interaction history");
   });
 
-  it("repairs an oversize tool error with an under-cap update on the next real SDK step", async () => {
+  it.each([
+    [
+      "update with a shorter narrative",
+      toolCallResult("update_memory", { content: "a".repeat(8000) }, "repaired"),
+      { updated: true, content: "a".repeat(8000) },
+    ],
+    [
+      "leave unchanged",
+      toolCallResult("leave_memory_unchanged", {}, "unchanged"),
+      { updated: false },
+    ],
+  ])("repairs an oversize tool error on the next step: %s", async (_scenario, nextStep, expected) => {
+    const oversize = toolCallResult("update_memory", { content: "a".repeat(8001) }, "oversize");
     let step = 0;
 
     const model = new MockLanguageModelV3({
-      doGenerate: async () => {
-        step += 1;
-
-        return step === 1
-          ? toolCallResult("update_memory", { content: "a".repeat(8001) }, "oversize")
-          : toolCallResult("update_memory", { content: "a".repeat(8000) }, "repaired");
-      },
+      doGenerate: async () => (step++ === 0 ? oversize : nextStep),
     });
 
     const realAgent = createRealLoopAgent(mockEnv, model);
 
-    const result = await realAgent.updateMemory("Memory", "Question", "Answer");
-
-    expect(result).toEqual({ updated: true, content: "a".repeat(8000) });
-    expect(model.doGenerateCalls).toHaveLength(2);
-  });
-
-  it("can leave memory unchanged after an oversize tool error on the next real SDK step", async () => {
-    let step = 0;
-
-    const model = new MockLanguageModelV3({
-      doGenerate: async () => {
-        step += 1;
-
-        return step === 1
-          ? toolCallResult("update_memory", { content: "a".repeat(8001) }, "oversize")
-          : toolCallResult("leave_memory_unchanged", {}, "unchanged");
-      },
-    });
-
-    const realAgent = createRealLoopAgent(mockEnv, model);
-
-    const result = await realAgent.updateMemory("Memory", "Question", "Answer");
-
-    expect(result).toEqual({ updated: false });
+    expect(await realAgent.updateMemory("Memory", "Question", "Answer")).toEqual(expected);
     expect(model.doGenerateCalls).toHaveLength(2);
   });
 
@@ -360,6 +360,58 @@ Paragraph 3: Currently focused on deployment preparation.`;
       "recognized memory tool"
     );
     expect(model.doGenerateCalls).toHaveLength(3);
+  });
+
+  it.each([
+    "A12345678",
+    "a12 345 678",
+  ])("rejects a service number and accepts a clean rewrite (%s)", async (number) => {
+    const content = "Submitted a leave request.";
+    let step = 0;
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () =>
+        step++ === 0
+          ? toolCallResult("update_memory", { content: `Service number: (${number}).` }, "first")
+          : toolCallResult("update_memory", { content }, "rewritten"),
+    });
+
+    const result = await createRealLoopAgent(mockEnv, model).updateMemory("Memory", "Q", "A");
+
+    expect(result).toEqual({ updated: true, content });
+    expect(model.doGenerateCalls).toHaveLength(2);
+    expect(JSON.stringify(model.doGenerateCalls[1].prompt)).toContain(
+      "Rewrite the full narrative without service numbers"
+    );
+  });
+
+  it("never returns a memory update if all three submissions contain a service number", async () => {
+    let step = 0;
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () =>
+        toolCallResult("update_memory", { content: "Service number A12 345 678" }, `bad-${++step}`),
+    });
+
+    const agent = createRealLoopAgent(mockEnv, model);
+
+    await expect(agent.updateMemory("Memory", "Q", "A")).rejects.toThrow("recognized memory tool");
+    expect(model.doGenerateCalls).toHaveLength(3);
+  });
+
+  it("does not mistake longer identifiers or dates for modern service numbers", async () => {
+    const content = "References BA12345678, A123456789 and 12345678. Training starts 2026-02-18.";
+
+    const model = new MockLanguageModelV3({
+      doGenerate: async () => toolCallResult("update_memory", { content }, "valid"),
+    });
+
+    await expect(
+      createRealLoopAgent(mockEnv, model).updateMemory("Memory", "Q", "A")
+    ).resolves.toEqual({
+      updated: true,
+      content,
+    });
   });
 
   it("completes a valid first tool call in one real SDK step", async () => {
