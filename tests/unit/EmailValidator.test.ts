@@ -129,6 +129,20 @@ describe("EmailValidator", () => {
       expect(validate({ [field]: value }).isValid).toBe(false);
     });
 
+    it.each([" ", ""])("accepts a multi-ID In-Reply-To with separator %j", (separator) => {
+      const ids = ["<first@example.org>", "<second@example.org>"];
+      const inReplyTo = ids.join(separator);
+
+      expect(validate({ inReplyTo }).isValid).toBe(true);
+      expect(parseMessageIdList(inReplyTo)).toEqual(ids);
+    });
+
+    it("rejects unrelated text interleaved with valid In-Reply-To IDs", () => {
+      const result = validate({ inReplyTo: "<first@example.org> junk <second@example.org>" });
+
+      expect(result.errors).toContain("Invalid In-Reply-To format");
+    });
+
     it("allows malformed non-control References tokens for outbound filtering", () => {
       expect(
         validate({ references: "<root@forces.gc.ca> malformed <next@forces.gc.ca>" }).isValid

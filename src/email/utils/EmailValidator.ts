@@ -68,8 +68,16 @@ export function validateEmailContent(parsedEmail: ParsedEmailData): ValidationRe
     errors.push("Invalid Message-ID format");
   }
 
-  if (parsedEmail.inReplyTo && !isValidMessageId(parsedEmail.inReplyTo)) {
-    errors.push("Invalid In-Reply-To format");
+  if (parsedEmail.inReplyTo) {
+    const ids = parseMessageIdList(parsedEmail.inReplyTo);
+
+    if (
+      hasControlCharacters(parsedEmail.inReplyTo) ||
+      ids.length === 0 ||
+      ids.join("") !== parsedEmail.inReplyTo.replaceAll(" ", "")
+    ) {
+      errors.push("Invalid In-Reply-To format");
+    }
   }
 
   if (parsedEmail.references && hasControlCharacters(parsedEmail.references)) {

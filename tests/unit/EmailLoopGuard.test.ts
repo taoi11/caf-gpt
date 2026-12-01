@@ -21,11 +21,20 @@ describe("EmailLoopGuard", () => {
     ["Auto-Submitted", "auto-replied", /Auto-Submitted/i],
     ["Precedence", "bulk", /Precedence/i],
     ["Content-Type", "multipart/report; report-type=delivery-status", /Content-Type/i],
+    ["Content-Type", " Message/Delivery-Status ", /Content-Type/i],
     ["X-AutoReply", "yes", /Auto-reply headers/i],
   ])("ignores mail with %s: %s", (name, value, reason) => {
     const result = detectAutoReply(createMockParsedEmail({ headers: { [name]: value } }));
     expect(result.ignore).toBe(true);
     expect(result.reasons.join(" ")).toMatch(reason);
+  });
+
+  it("does not treat a MIME parameter containing a report type as a delivery report", () => {
+    const email = createMockParsedEmail({
+      headers: { "Content-Type": 'text/plain; name="multipart/report meeting notes.txt"' },
+    });
+
+    expect(detectAutoReply(email)).toMatchObject({ ignore: false, categories: [] });
   });
 
   it("should not ignore subject-only auto-reply patterns", () => {
