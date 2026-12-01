@@ -285,6 +285,8 @@ export class ToolReadingAgent extends BaseAgent {
       prompt: rendered.user,
       temperature: modelConfig.temperature,
       maxOutputTokens: modelConfig.maxOutputTokens,
+      // AI SDK forced tool calling: every step calls a tool, so the answer can only arrive via submit_answer.
+      toolChoice: "required" as const,
       // A rejected submit_answer call must not end the loop; only an accepted one does.
       stopWhen: [stepCountIs(maxSteps), stopOnReadToolError, () => acceptedAnswer !== undefined],
       tools: {

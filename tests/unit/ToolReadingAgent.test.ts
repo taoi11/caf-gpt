@@ -193,6 +193,16 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
     expect(firstPrompt).toContain(QUESTION);
   });
 
+  it("forces a tool call at every step so the answer can only arrive through submit_answer", async () => {
+    const model = scriptedModel([readStep("5019-0"), submitStep("Answer")]);
+
+    await agentFor(model).research({ question: QUESTION });
+
+    for (const call of model.doGenerateCalls) {
+      expect(call.toolChoice).toEqual({ type: "required" });
+    }
+  });
+
   it("fails loudly on the third bad Id and stops the loop at that step", async () => {
     const model = scriptedModel([readStep("1"), readStep("2"), readStep("3"), answerStep("x")]);
 
