@@ -101,7 +101,7 @@ The codebase uses **Vercel AI SDK** (`ai` + `workers-ai-provider`) with native W
 - **Tool validation**: Uses Zod input schemas for Prime Foo, memory, and `read_file` tool calls
 - **Tool calling**: Prime Foo, Memory Foo, and indexed policy agents use AI SDK `generateText()` tools
 - **AI Gateway**: Routes native models through `createWorkersAI` with the `AI` Worker binding and gateway `caf-gpt`; the OpenAI Responses route uses `workers-ai-provider/gateway`. No Cloudflare REST API token is used.
-- **Models**: `@cf/zai-org/glm-5.3` for the orchestrator and specialists (`glm-5.3-flash` was retired 2026-11-20); all use temperature 0 and explicit `reasoning_effort: "high"`.
+- **Models**: `openrouter/google/gemini-4-neon` (orchestrator, OpenRouter via AI Gateway, temperature 1 per Google's Gemini 3+ guidance) and `@cf/zai-org/glm-5.3` (specialists and memory, temperature 0); all request high reasoning effort. `createModel` routes `@cf/` to the Workers AI binding, `openrouter/<id>` to OpenRouter chat, and other ids to OpenAI Responses.
 - **Streaming is disabled** for CPU efficiency in Cloudflare Workers
 
 ## Adding New Agents/Sub-agents

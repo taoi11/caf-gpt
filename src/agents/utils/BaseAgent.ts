@@ -1,19 +1,20 @@
 /**
  * src/agents/utils/BaseAgent.ts
  *
- * Base agent with native Workers AI and OpenAI Responses integration through AI Gateway
+ * Base agent with Workers AI, OpenRouter and OpenAI Responses integration through AI Gateway
  *
  * Top-level declarations:
  * - BaseAgentDependencies: Injectable model and generation functions for BaseAgent workflows
  * - CreateModelDependencies: Injectable provider factories for model construction
  * - BaseAgent: Base agent with AI SDK integration and template-based prompts
  * - isOpenAIResponsesModel: Checks if a model uses the OpenAI Responses provider
- * - createModel: Routes native Workers AI or OpenAI Responses models through AI Gateway
+ * - createModel: Routes Workers AI, OpenRouter or OpenAI Responses models through AI Gateway
  * - createProviderOptions: Creates model-specific provider options
  * - callLangChain: Plain-text model call used by one-call sub-agents
  */
 
 import { createOpenAI } from "@ai-sdk/openai";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import type { LanguageModel } from "ai";
 import { generateText } from "ai";
 import { createWorkersAI } from "workers-ai-provider";
@@ -41,6 +42,7 @@ type ModelProviderOptions = Record<string, JsonObject>;
 // Injectable provider factories used to construct an OpenAI Responses model.
 export interface CreateModelDependencies {
   createOpenAI: typeof createOpenAI;
+  createOpenRouter: typeof createOpenRouter;
   createGatewayFetch: typeof createGatewayFetch;
 }
 
@@ -52,6 +54,7 @@ export interface BaseAgentDependencies {
 
 const CLOUDFLARE_AI_GATEWAY = "caf-gpt";
 const OPENAI_MODEL_PREFIX = "openai/";
+const OPENROUTER_MODEL_PREFIX = "openrouter/";
 const GPT_56_MODEL_PREFIX = "openai/gpt-5.6-";
 
 const OPENAI_RESPONSES_OPTIONS = {
@@ -73,20 +76,43 @@ export function createProviderOptions(model: string): ModelProviderOptions | und
     return { "workers-ai": { reasoning_effort: "high" } };
   }
 
+  if (model.startsWith(OPENROUTER_MODEL_PREFIX)) {
+    return { openrouter: { reasoning: { effort: "high" } } };
+  }
+
   return isOpenAIResponsesModel(model) ? OPENAI_RESPONSES_OPTIONS : undefined;
 }
 
-/** Routes native Workers AI models through the binding, retaining Responses for other models. */
+/**
+ * Routes models through AI Gateway: `@cf/` via the Workers AI binding, `openrouter/<id>` via
+ * OpenRouter chat with the gateway's stored OpenRouter key, anything else via OpenAI Responses.
+ */
 export function createModel(
   env: Env,
   model: string,
-  dependencies: CreateModelDependencies = { createOpenAI, createGatewayFetch }
+  dependencies: CreateModelDependencies = { createOpenAI, createOpenRouter, createGatewayFetch }
 ): LanguageModel {
   if (model.startsWith("@cf/")) {
     return createWorkersAI({
       binding: env.AI,
       gateway: { id: CLOUDFLARE_AI_GATEWAY },
     })(model);
+  }
+
+  if (model.startsWith(OPENROUTER_MODEL_PREFIX)) {
+    // Forward the Worker's OPENROUTER_TOKEN secret (BYOK); without it, AI Gateway uses its stored key.
+    const token = env.OPENROUTER_TOKEN;
+
+    const openrouter = dependencies.createOpenRouter({
+      apiKey: token ?? "unused",
+      fetch: dependencies.createGatewayFetch({
+        binding: env.AI,
+        gateway: CLOUDFLARE_AI_GATEWAY,
+        byok: Boolean(token),
+      }),
+    });
+
+    return openrouter.chat(model.slice(OPENROUTER_MODEL_PREFIX.length));
   }
 
   const openai = dependencies.createOpenAI({
