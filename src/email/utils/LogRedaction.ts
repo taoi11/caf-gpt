@@ -97,7 +97,7 @@ export const TOOL_READ_REASONS = [
   "tool_input_invalid",
   "step_limit_reached",
   "no_successful_reads",
-  "empty_answer",
+  "no_accepted_answer",
 ] as const;
 
 /** One fixed read_file research outcome code. */

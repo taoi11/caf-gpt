@@ -1,7 +1,7 @@
 /**
  * tests/unit/IndexedPolicyAgents.test.ts
  * DOAD and QR&O configuration, bounded document reads, and QR&O manifest contracts.
- * - mockReads: Script the model's read_file calls
+ * - mockReads: Script the model's reads and final submission
  */
 
 import { MockLanguageModelV3 } from "ai/test";
@@ -19,7 +19,12 @@ type ExecuteRead = (input: { file: string }) => Promise<{ ok: boolean; content: 
 interface ReadOptions {
   system: string;
   prompt: string;
-  tools: { read_file: { execute: ExecuteRead } };
+  tools: {
+    read_file: { execute: ExecuteRead };
+    submit_answer: {
+      execute: (input: { answer: string; sources: string[] }) => Promise<{ ok: boolean }>;
+    };
+  };
 }
 
 const generateText = vi.fn();
@@ -84,9 +89,15 @@ const domains = [
 /** Script a model answer after its requested read_file calls. */
 function mockReads(ids: readonly string[], text = "Answer") {
   generateText.mockImplementationOnce(async ({ tools }: ReadOptions) => {
-    for (const file of ids) await tools.read_file.execute({ file });
+    const sources: string[] = [];
 
-    return { text };
+    for (const file of ids) {
+      if ((await tools.read_file.execute({ file })).ok) sources.push(file);
+    }
+
+    await tools.submit_answer.execute({ answer: text, sources });
+
+    return {};
   });
 }
 
@@ -162,13 +173,41 @@ Query: {user_input}`
     generateText.mockImplementationOnce(async ({ tools }: ReadOptions) => {
       ({ content } = await tools.read_file.execute({ file: first }));
 
-      return { text: "Answer" };
+      await tools.submit_answer.execute({ answer: "Answer", sources: [first] });
+
+      return {};
     });
 
     await agent.research({ question });
     expect(content).toContain(`<${domain.firstTag}>`);
     expect(content).toContain(`</${domain.firstTag}>`);
     expect(content).toContain(domain.firstBody);
+  });
+
+  it("keeps existing document delimiters and uses exact IDs independently of them", async () => {
+    const nestedIds =
+      category === "qro" ? ["archive/ch-16.md", "current/ch-16.md"] : ["archive/101"];
+
+    bucket.seed(indexKey, nestedIds.map((id) => `| ${id} | Policy | ${pathFor(id)} |`).join("\n"));
+
+    for (const id of nestedIds) bucket.seed(`${category}/${pathFor(id)}`, `Body for ${id}`);
+
+    const tags: string[] = [];
+    generateText.mockImplementationOnce(async ({ tools }: ReadOptions) => {
+      for (const file of nestedIds) {
+        const { content } = await tools.read_file.execute({ file });
+        tags.push(content.split("\n")[0]);
+      }
+
+      await tools.submit_answer.execute({ answer: "Answer", sources: nestedIds });
+
+      return {};
+    });
+
+    await expect(agent.research({ question })).resolves.toBe("Answer");
+    expect(tags).toEqual(
+      category === "qro" ? ["<QRO_chapter_ch-16>", "<QRO_chapter_ch-16>"] : ["<DOAD_archive/101>"]
+    );
   });
 
   it("allows two invalid reads followed by a correction", async () => {
@@ -244,7 +283,12 @@ Query: {user_input}`
         [...domain.ids, first].map((file) => tools.read_file.execute({ file }))
       );
 
-      return { text: "Answer based on bounded concurrent reads" };
+      await tools.submit_answer.execute({
+        answer: "Answer based on bounded concurrent reads",
+        sources: [...domain.ids],
+      });
+
+      return {};
     });
 
     expect(await agent.research({ question })).toContain("bounded concurrent reads");
@@ -269,7 +313,7 @@ Query: {user_input}`
       return { text: "Should not be trusted", steps: [{ content: [{ type: "tool-error" }] }] };
     });
 
-    await expect(agent.research({ question })).rejects.toThrow("read_file input was invalid");
+    await expect(agent.research({ question })).rejects.toThrow("research tool input was invalid");
   });
 });
 

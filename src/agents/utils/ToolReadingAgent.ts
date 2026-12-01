@@ -1,14 +1,13 @@
 /**
  * src/agents/utils/ToolReadingAgent.ts
  *
- * Base class for one-call agents that answer by reading indexed documents through a bounded
- * read_file tool (the small model picks documents from the full index in its prompt)
+ * Base class for indexed agents that read documents and submit a source-checked answer
  *
  * Top-level declarations:
- * - ToolReadLimits: Limits enforced by the read_file tool
+ * - ToolReadLimits: Read limits and the shared tool correction budget
  * - ToolReadingAgentConfig: Configuration for tool-reading agent behavior (includes tag callback)
  * - ToolReadingAgentDependencies: Injectable BaseAgent dependencies
- * - ToolReadingAgent: Config-driven agent that runs one read_file tool loop and answers from what it read
+ * - ToolReadingAgent: Config-driven agent that runs a bounded read and answer submission loop
  */
 
 import { APICallError, stepCountIs, tool } from "ai";
@@ -38,13 +37,13 @@ import {
 } from "./BaseAgent";
 import { parseManifestIndex } from "./ManifestParser";
 
-/** Limits for read_file attempts, successful reads, and correctable bad calls. */
+/** Limits for read_file attempts, successful reads, and correctable calls to either tool. */
 export interface ToolReadLimits {
   /** Most read_file calls the model may make (good and bad). */
   totalCalls: number;
   /** Most documents the model may successfully read. */
   successfulReads: number;
-  /** Bad calls (unknown Id, read limit reached) returned to the model before the run fails. */
+  /** Bad calls across read_file and submit_answer before the run fails. */
   badCalls: number;
 }
 
@@ -79,7 +78,7 @@ interface ReadFileResult {
 
 export const POLICY_READ_LIMITS = { totalCalls: 5, successfulReads: 3, badCalls: 2 } as const;
 
-/** Config-driven indexed document agent: one model call with a bounded read_file tool. */
+/** Config-driven indexed document agent with bounded reads and a final answer tool. */
 export class ToolReadingAgent extends BaseAgent {
   constructor(
     env: Env,
@@ -192,11 +191,14 @@ export class ToolReadingAgent extends BaseAgent {
     });
 
     const providerOptions = createProviderOptions(modelConfig.model);
-    const maxSteps = readLimits.totalCalls + 1;
+    // At most three successful reads and two corrections, then the final submission.
+    const maxSteps = readLimits.successfulReads + readLimits.badCalls + 1;
 
     const counts = { totalCalls: 0, successfulReads: 0, badCalls: 0 };
+    const readIds = new Set<string>();
+    let acceptedAnswer: string | undefined;
     let reservedReads = 0;
-    // First error a read_file execution threw; rethrown after generation so its type survives.
+    // Rethrow the first execution error after generation so its type survives.
     let toolFailed = false;
     let toolFailure: unknown;
     let toolFailureReason: ToolReadReason = "tool_failed";
@@ -209,19 +211,31 @@ export class ToolReadingAgent extends BaseAgent {
 
     // A bad call is returned to the model to correct; past the budget the run fails loudly.
     // The model-supplied file value is only echoed back to the model, never logged or thrown.
-    const markBadCall = (message: string): ReadFileResult => {
+    const markBadCall = (content: string) => {
       if (counts.badCalls >= readLimits.badCalls) {
         toolFailureReason = "bad_call_budget_exhausted";
 
-        throw new AgentValidationError(`${policyType} read_file correction budget exhausted`);
+        throw new AgentValidationError(`${policyType} tool correction budget exhausted`);
       }
 
       counts.badCalls += 1;
 
-      return {
-        ok: false,
-        content: `read_file error: ${message}. Choose a valid file from the provided index.`,
-      };
+      return { ok: false as const, content };
+    };
+
+    const trackToolFailure = async <Result>(execute: () => Result | Promise<Result>) => {
+      try {
+        return await execute();
+      } catch (error) {
+        if (!toolFailed) {
+          toolFailed = true;
+          toolFailure = error;
+          diagnostics.readReason = toolFailureReason;
+          Object.assign(diagnostics, counts);
+        }
+
+        throw error;
+      }
     };
 
     const readFile = async (file: string): Promise<ReadFileResult> => {
@@ -234,13 +248,15 @@ export class ToolReadingAgent extends BaseAgent {
       counts.totalCalls += 1;
 
       if (counts.successfulReads + reservedReads >= readLimits.successfulReads) {
-        return markBadCall("successful read limit already reached");
+        return markBadCall("read_file error: successful read limit already reached.");
       }
 
       const filePath = fileById.get(file);
 
       if (filePath === undefined) {
-        return markBadCall(`"${file}" is not in the provided index`);
+        return markBadCall(
+          `read_file error: "${file}" is not in the provided index. Choose a valid file from the provided index.`
+        );
       }
 
       // Reserve before awaiting R2 so parallel calls cannot overrun the success cap.
@@ -248,6 +264,8 @@ export class ToolReadingAgent extends BaseAgent {
 
       try {
         const doc = await this.docRetriever.getDocument(this.agentConfig.category, filePath);
+        const content = this.agentConfig.formatDocumentTag(file, doc);
+        readIds.add(file);
         counts.successfulReads += 1;
         const { successfulReads, totalCalls } = counts;
         this.logger.info(
@@ -255,7 +273,7 @@ export class ToolReadingAgent extends BaseAgent {
           toLoggableToolReadDiagnostics({ successfulReads, totalCalls })
         );
 
-        return { ok: true, content: this.agentConfig.formatDocumentTag(file, doc) };
+        return { ok: true, content };
       } finally {
         reservedReads -= 1;
       }
@@ -267,7 +285,8 @@ export class ToolReadingAgent extends BaseAgent {
       prompt: rendered.user,
       temperature: modelConfig.temperature,
       maxOutputTokens: modelConfig.maxOutputTokens,
-      stopWhen: [stepCountIs(maxSteps), stopOnReadToolError],
+      // A rejected submit_answer call must not end the loop; only an accepted one does.
+      stopWhen: [stepCountIs(maxSteps), stopOnReadToolError, () => acceptedAnswer !== undefined],
       tools: {
         read_file: tool({
           description:
@@ -275,20 +294,31 @@ export class ToolReadingAgent extends BaseAgent {
           inputSchema: z.object({
             file: z.string().min(1).describe("Exact indexed document identifier to read"),
           }),
-          execute: async ({ file }) => {
-            try {
-              return await readFile(file);
-            } catch (error) {
-              if (!toolFailed) {
-                toolFailed = true;
-                toolFailure = error;
-                diagnostics.readReason = toolFailureReason;
-                Object.assign(diagnostics, counts);
+          execute: ({ file }) => trackToolFailure(() => readFile(file)),
+        }),
+        submit_answer: tool({
+          description:
+            "Submit the final answer and exact index IDs you successfully read and used.",
+          inputSchema: z.object({
+            answer: z.string().describe("Final answer with human-readable policy citations"),
+            sources: z.array(z.string()).describe("One or more exact IDs from successful reads"),
+          }),
+          execute: ({ answer, sources }) =>
+            trackToolFailure(() => {
+              if (answer.trim().length === 0) {
+                return markBadCall("submit_answer error: provide a non-blank answer.");
               }
 
-              throw error;
-            }
-          },
+              if (sources.length === 0 || sources.some((id) => !readIds.has(id))) {
+                return markBadCall(
+                  "submit_answer error: cite at least one source and use only exact index IDs from successful read_file calls in this run."
+                );
+              }
+
+              acceptedAnswer ??= answer;
+
+              return { ok: true as const };
+            }),
         }),
       },
       ...(providerOptions && { providerOptions }),
@@ -305,12 +335,12 @@ export class ToolReadingAgent extends BaseAgent {
       // Typed app errors (storage, validation) pass through so the cause stays visible.
       if (toolFailure instanceof BaseAppError) throw toolFailure;
 
-      throw new AgentValidationError(`${policyType} read_file tool failed`);
+      throw new AgentValidationError(`${policyType} research tool failed`);
     }
 
     if (steps.some((step) => step.content.some((part) => part.type === "tool-error"))) {
       // A tool-error without a thrown execute error means the model's tool input was rejected.
-      throw fail("tool_input_invalid", `${policyType} read_file input was invalid`);
+      throw fail("tool_input_invalid", `${policyType} research tool input was invalid`);
     }
 
     if (result.finishReason === "length") {
@@ -319,12 +349,11 @@ export class ToolReadingAgent extends BaseAgent {
       );
     }
 
-    const answer = result.text?.trim() ?? "";
     const lastStep = steps.at(-1);
     const endedOnToolCall = lastStep?.content.some((part) => part.type === "tool-call") ?? false;
 
-    if (answer.length === 0 && steps.length >= maxSteps && endedOnToolCall) {
-      throw fail("step_limit_reached", `${policyType} read_file step limit reached before answer`);
+    if (acceptedAnswer === undefined && steps.length >= maxSteps && endedOnToolCall) {
+      throw fail("step_limit_reached", `${policyType} step limit reached before answer submission`);
     }
 
     if (counts.successfulReads === 0) {
@@ -334,8 +363,8 @@ export class ToolReadingAgent extends BaseAgent {
       );
     }
 
-    if (answer.length === 0) {
-      throw fail("empty_answer", "AI SDK returned empty content");
+    if (acceptedAnswer === undefined) {
+      throw fail("no_accepted_answer", `${policyType} model did not submit an accepted answer`);
     }
 
     this.logger.info(
@@ -343,6 +372,6 @@ export class ToolReadingAgent extends BaseAgent {
       toLoggableToolReadDiagnostics(diagnostics)
     );
 
-    return result.text;
+    return acceptedAnswer;
   }
 }

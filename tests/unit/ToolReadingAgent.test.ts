@@ -4,7 +4,7 @@
  * Unit tests for the read_file tool loop under the real AI SDK generateText (scripted mock model)
  *
  * Top-level declarations:
- * - readStep / answerStep: Scripted model steps (one read_file call, or a final text answer)
+ * - readStep / submitStep / answerStep: Scripted reads, submissions, and plain-text responses
  * - scriptedModel: Mock model that replays the given steps in order
  * - loggedText / expectLogged: Logger capture for content-leak and count-field checks
  */
@@ -65,7 +65,24 @@ function readStep(file: string): ScriptedStep {
   };
 }
 
-/** One model step that answers with text. */
+/** One model step that submits a final answer and its source IDs. */
+function submitStep(answer: string, sources = ["5019-0"]): ScriptedStep {
+  return {
+    content: [
+      {
+        type: "tool-call",
+        toolCallId: `call-${crypto.randomUUID()}`,
+        toolName: "submit_answer",
+        input: JSON.stringify({ answer, sources }),
+      },
+    ],
+    finishReason: { unified: "tool-calls", raw: undefined },
+    usage,
+    warnings: [],
+  };
+}
+
+/** One model step that tries to answer outside the final tool. */
 function answerStep(text: string): ScriptedStep {
   return {
     content: [{ type: "text", text }],
@@ -144,7 +161,7 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
   });
 
   it("returns a bad Id to the model as an error, then answers from a corrected read", async () => {
-    const model = scriptedModel([readStep("5019"), readStep("5019-0"), answerStep("Answer")]);
+    const model = scriptedModel([readStep("5019"), readStep("5019-0"), submitStep("Answer")]);
 
     await expect(agentFor(model).research({ question: QUESTION })).resolves.toBe("Answer");
 
@@ -166,7 +183,7 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
   });
 
   it("puts the full index table in the prompt", async () => {
-    const model = scriptedModel([readStep("5019-0"), answerStep("Answer")]);
+    const model = scriptedModel([readStep("5019-0"), submitStep("Answer")]);
 
     await agentFor(model).research({ question: QUESTION });
 
@@ -271,21 +288,80 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
     expect(model.doGenerateCalls).toHaveLength(0);
   });
 
-  it("rejects a blank answer despite a successful read", async () => {
-    const model = scriptedModel([readStep("5019-0"), answerStep(" ")]);
+  it("rejects C7's plain-text answer citing an indexed document it did not read", async () => {
+    const model = scriptedModel([
+      readStep("5019-0"),
+      answerStep("The rule comes from DOAD 5031-1."),
+    ]);
 
-    await expect(agentFor(model).research({ question: QUESTION })).rejects.toThrow(
-      "AI SDK returned empty content"
-    );
+    const failure = agentFor(model).research({ question: QUESTION });
+    await expect(failure).rejects.toBeInstanceOf(AgentValidationError);
+    await expect(failure).rejects.toThrow("did not submit an accepted answer");
     expectLogged("doad_foo tool-reading research failed", {
-      readReason: "empty_answer",
+      readReason: "no_accepted_answer",
       successfulReads: 1,
       steps: 2,
     });
   });
 
+  it.each([
+    { answer: "Unsupported conclusion", sources: ["5019-0", "5031-1"] },
+    { answer: "Missing sources", sources: [] },
+    { answer: " ", sources: ["5019-0"] },
+  ])("returns a correctable error for invalid submissions: $answer", async ({
+    answer,
+    sources,
+  }) => {
+    const model = scriptedModel([
+      readStep("5019-0"),
+      submitStep(answer, sources),
+      submitStep("Corrected answer citing DOAD 5019-0."),
+      answerStep("Should never run"),
+    ]);
+
+    await expect(agentFor(model).research({ question: QUESTION })).resolves.toBe(
+      "Corrected answer citing DOAD 5019-0."
+    );
+    expect(model.doGenerateCalls).toHaveLength(3);
+    expect(JSON.stringify(model.doGenerateCalls[2].prompt)).toContain("submit_answer error:");
+  });
+
+  it("shares the two corrections across both tools and accepts a sixth-step submission", async () => {
+    const model = scriptedModel([
+      readStep("5019-0"),
+      submitStep("Wrong source", ["5031-1"]),
+      readStep("not-in-index"),
+      readStep("5031-1"),
+      readStep("5019-0"),
+      submitStep("Answer", ["5019-0", "5031-1"]),
+    ]);
+
+    await expect(agentFor(model).research({ question: QUESTION })).resolves.toBe("Answer");
+    expectLogged("doad_foo tool-reading research", {
+      totalCalls: 4,
+      successfulReads: 3,
+      badCalls: 2,
+      steps: 6,
+    });
+  });
+
+  it("fails on a third bad call across reads and submissions", async () => {
+    const model = scriptedModel([
+      readStep("not-in-index"),
+      readStep("5019-0"),
+      submitStep("Wrong source", ["5031-1"]),
+      submitStep("Wrong source again", ["5031-1"]),
+      submitStep("Too late"),
+    ]);
+
+    await expect(agentFor(model).research({ question: QUESTION })).rejects.toThrow(
+      "correction budget exhausted"
+    );
+    expect(model.doGenerateCalls).toHaveLength(4);
+  });
+
   it("rejects a nonblank answer truncated after a successful read", async () => {
-    const answer = answerStep("The answer is subject to the following exception:");
+    const answer = submitStep("The answer is subject to the following exception:");
     answer.finishReason = { unified: "length", raw: "length" };
     const model = scriptedModel([readStep("5019-0"), answer]);
 
@@ -313,7 +389,7 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
     const model = scriptedModel([
       readStep("not-a-real-id"),
       readStep("5019-0"),
-      answerStep("Model answer text"),
+      submitStep("Model answer text"),
     ]);
 
     await agentFor(model).research({ question: QUESTION });
