@@ -60,9 +60,15 @@ const OPENAI_MODEL_PREFIX = "openai/";
 const OPENROUTER_MODEL_PREFIX = "openrouter/";
 const GPT_56_MODEL_PREFIX = "openai/gpt-5.6-";
 
+// Workers AI models that accept `reasoning_effort: "high"`; other `@cf/` models may reject it.
+const WORKERS_AI_REASONING_MODELS = new Set([
+  "@cf/zai-org/glm-5.3",
+  "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+]);
+
 /** Creates model-specific reasoning and storage options for AI SDK calls. */
 export function createProviderOptions(model: string): ModelProviderOptions | undefined {
-  if (model === "@cf/zai-org/glm-5.3") {
+  if (WORKERS_AI_REASONING_MODELS.has(model)) {
     return { "workers-ai": { reasoning_effort: "high" } };
   }
 
