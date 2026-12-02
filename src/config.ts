@@ -51,10 +51,10 @@ const MAIN_MODEL: LLMModelConfig = {
 };
 
 // Feedback notes: PaceFoo's notes, which Prime Foo sends verbatim.
-// Gemini 4 Neon through OpenRouter, routed by AI Gateway with its stored OpenRouter key.
+// Gemini 4 Neon through AI Gateway, billed to Unified Billing credits.
 // Temperature 1 follows Google's guidance for Gemini 3+ models; lower values can cause looping.
 const FEEDBACK_NOTES_MODEL: LLMModelConfig = {
-  model: "openrouter/google/gemini-4-neon",
+  model: "google/gemini-4-neon",
   temperature: 1,
   maxOutputTokens: 16384,
 };

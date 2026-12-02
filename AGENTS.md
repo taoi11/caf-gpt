@@ -102,8 +102,8 @@ The codebase uses **Vercel AI SDK** (`ai` + `workers-ai-provider`) with native W
 - **Prompt templating**: Uses `PromptManager` with `{variable}` syntax for template rendering
 - **Tool validation**: Uses Zod input schemas for Prime Foo, memory, and indexed research tool calls
 - **Tool calling**: Prime Foo, Memory Foo, and indexed policy agents use AI SDK `generateText()` tools
-- **AI Gateway**: Routes native models through `createWorkersAI` with the `AI` Worker binding and gateway `caf-gpt`; the OpenAI Responses route uses `workers-ai-provider/gateway`. No Cloudflare REST API token is used.
-- **Models**: four selections in `src/config.ts`. **Main** (Prime Foo) and **memory** (Memory Foo) use `@cf/zai-org/glm-5.3`; **feedback notes** (Pace Foo) use `openrouter/google/gemini-4-neon` (OpenRouter via AI Gateway, temperature 1 per Google's Gemini 3+ guidance); **research** (Leave, DOAD and QR&O Foo) uses `@cf/deepseek-ai/deepseek-v4.1-flash-1017`. Temperature is 0 except for Gemini. All request high reasoning effort. `createModel` routes `@cf/` to the Workers AI binding, `openrouter/<id>` to OpenRouter chat, and other ids to OpenAI Responses.
+- **AI Gateway**: Routes native models through `createWorkersAI` with the `AI` Worker binding and gateway `caf-gpt`; the Google Gemini and OpenAI Responses routes use `workers-ai-provider/gateway` with no provider key, so third-party calls are billed to AI Gateway Unified Billing credits. No Cloudflare REST API token is used.
+- **Models**: four selections in `src/config.ts`. **Main** (Prime Foo) and **memory** (Memory Foo) use `@cf/zai-org/glm-5.3`; **feedback notes** (Pace Foo) use `google/gemini-4-neon` (native Gemini API via AI Gateway, temperature 1 per Google's Gemini 3+ guidance); **research** (Leave, DOAD and QR&O Foo) uses `@cf/deepseek-ai/deepseek-v4.1-flash-1017`. Temperature is 0 except for Gemini. All request high reasoning effort. `createModel` routes `@cf/` to the Workers AI binding, `google/<id>` to the native Gemini API (`@ai-sdk/google`), and other ids to OpenAI Responses.
 - **Streaming is disabled** for CPU efficiency in Cloudflare Workers
 
 ## Adding New Agents/Sub-agents
