@@ -1,21 +1,21 @@
 /**
  * src/agents/utils/BaseAgent.ts
  *
- * Base agent with Workers AI, OpenRouter and OpenAI Responses integration through AI Gateway
+ * Base agent with Workers AI, Google Gemini and OpenAI Responses integration through AI Gateway
  *
  * Top-level declarations:
  * - BaseAgentDependencies: Injectable model and generation functions for BaseAgent workflows
  * - CreateModelDependencies: Injectable provider factories for model construction
  * - BaseAgent: Base agent with AI SDK integration and template-based prompts
- * - createModel: Routes Workers AI, OpenRouter or OpenAI Responses models through AI Gateway
+ * - createModel: Routes Workers AI, Google Gemini or OpenAI Responses models through AI Gateway
  * - createProviderOptions: Creates model-specific provider options
  * - stopOnToolError: Stops a generation loop after a tool failure
  * - getProviderError: Gets the last provider failure when AI SDK retries wrap it
  * - isModelTimeout: Detects AI SDK and platform abort or timeout errors
  */
 
+import { createGoogleGenerativeAI } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
-import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import {
   APICallError,
   generateText,
@@ -42,10 +42,10 @@ interface LLMCallParams {
 
 type ModelProviderOptions = NonNullable<Parameters<typeof generateText>[0]["providerOptions"]>;
 
-// Injectable provider factories used to construct an OpenAI Responses model.
+// Injectable provider factories used to construct gateway-routed models.
 export interface CreateModelDependencies {
   createOpenAI: typeof createOpenAI;
-  createOpenRouter: typeof createOpenRouter;
+  createGoogleGenerativeAI: typeof createGoogleGenerativeAI;
   createGatewayFetch: typeof createGatewayFetch;
 }
 
@@ -57,17 +57,23 @@ export interface BaseAgentDependencies {
 
 const CLOUDFLARE_AI_GATEWAY = "caf-gpt";
 const OPENAI_MODEL_PREFIX = "openai/";
-const OPENROUTER_MODEL_PREFIX = "openrouter/";
+const GOOGLE_MODEL_PREFIX = "google/";
 const GPT_56_MODEL_PREFIX = "openai/gpt-5.6-";
+
+// Workers AI models that accept `reasoning_effort: "high"`; other `@cf/` models may reject it.
+const WORKERS_AI_REASONING_MODELS = new Set([
+  "@cf/zai-org/glm-5.3",
+  "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+]);
 
 /** Creates model-specific reasoning and storage options for AI SDK calls. */
 export function createProviderOptions(model: string): ModelProviderOptions | undefined {
-  if (model === "@cf/zai-org/glm-5.3") {
+  if (WORKERS_AI_REASONING_MODELS.has(model)) {
     return { "workers-ai": { reasoning_effort: "high" } };
   }
 
-  if (model.startsWith(OPENROUTER_MODEL_PREFIX)) {
-    return { openrouter: { reasoning: { effort: "high" } } };
+  if (model.startsWith(GOOGLE_MODEL_PREFIX)) {
+    return { google: { thinkingConfig: { thinkingLevel: "high" } } };
   }
 
   return model.startsWith(GPT_56_MODEL_PREFIX)
@@ -76,13 +82,18 @@ export function createProviderOptions(model: string): ModelProviderOptions | und
 }
 
 /**
- * Routes models through AI Gateway: `@cf/` via the Workers AI binding, `openrouter/<id>` via
- * OpenRouter chat with the gateway's stored OpenRouter key, anything else via OpenAI Responses.
+ * Routes models through AI Gateway: `@cf/` via the Workers AI binding, `google/<id>` via the
+ * native Gemini API, anything else via OpenAI Responses. Third-party calls carry no provider key,
+ * so AI Gateway bills them to the account's Unified Billing credits.
  */
 export function createModel(
   env: Env,
   model: string,
-  dependencies: CreateModelDependencies = { createOpenAI, createOpenRouter, createGatewayFetch }
+  dependencies: CreateModelDependencies = {
+    createOpenAI,
+    createGoogleGenerativeAI,
+    createGatewayFetch,
+  }
 ): LanguageModel {
   if (model.startsWith("@cf/")) {
     return createWorkersAI({
@@ -91,29 +102,18 @@ export function createModel(
     })(model);
   }
 
-  if (model.startsWith(OPENROUTER_MODEL_PREFIX)) {
-    // Forward the Worker's OPENROUTER_TOKEN secret (BYOK); without it, AI Gateway uses its stored key.
-    const token = env.OPENROUTER_TOKEN;
+  const gatewayFetch = dependencies.createGatewayFetch({
+    binding: env.AI,
+    gateway: CLOUDFLARE_AI_GATEWAY,
+  });
 
-    const openrouter = dependencies.createOpenRouter({
-      apiKey: token ?? "unused",
-      fetch: dependencies.createGatewayFetch({
-        binding: env.AI,
-        gateway: CLOUDFLARE_AI_GATEWAY,
-        byok: Boolean(token),
-      }),
-    });
-
-    return openrouter.chat(model.slice(OPENROUTER_MODEL_PREFIX.length));
+  if (model.startsWith(GOOGLE_MODEL_PREFIX)) {
+    return dependencies.createGoogleGenerativeAI({ apiKey: "unused", fetch: gatewayFetch })(
+      model.slice(GOOGLE_MODEL_PREFIX.length)
+    );
   }
 
-  const openai = dependencies.createOpenAI({
-    apiKey: "unused",
-    fetch: dependencies.createGatewayFetch({
-      binding: env.AI,
-      gateway: CLOUDFLARE_AI_GATEWAY,
-    }),
-  });
+  const openai = dependencies.createOpenAI({ apiKey: "unused", fetch: gatewayFetch });
 
   const modelId = model.startsWith(OPENAI_MODEL_PREFIX)
     ? model.slice(OPENAI_MODEL_PREFIX.length)

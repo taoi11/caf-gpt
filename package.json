@@ -14,8 +14,8 @@
     "format": "biome format --write ."
   },
   "dependencies": {
+    "@ai-sdk/google": "^3.0.152",
     "@ai-sdk/openai": "^3.0.48",
-    "@openrouter/ai-sdk-provider": "^2.10.0",
     "agents": "^0.14.1",
     "ai": "^6.0.116",
     "domhandler": "^5.0.3",
