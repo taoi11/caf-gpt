@@ -43,11 +43,22 @@ describe("createConfig", () => {
     try {
       first.llm.models.leaveFoo.model = "fixture-model";
 
-      expect(first.llm.models.paceFoo.model).toBe(original);
+      expect(first.llm.models.doadFoo.model).toBe(original);
       expect(createConfig().llm.models.leaveFoo.model).toBe(original);
       expect(createConfig().llm.models.primeFoo).not.toBe(first.llm.models.primeFoo);
     } finally {
       first.llm.models.leaveFoo.model = original;
     }
+  });
+
+  it("maps agents to the main, feedback-note, research and memory selections", () => {
+    const { models } = createConfig().llm;
+
+    expect(models.primeFoo.model).toBe("@cf/zai-org/glm-5.3");
+    expect(models.paceFoo.model).toBe("google/gemini-4-neon");
+    expect(models.leaveFoo.model).toBe("@cf/deepseek-ai/deepseek-v4.1-flash-1017");
+    expect(models.doadFoo.model).toBe(models.leaveFoo.model);
+    expect(models.qroFoo.model).toBe(models.leaveFoo.model);
+    expect(models.memoryFoo.model).toBe("@cf/zai-org/glm-5.3");
   });
 });

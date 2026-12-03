@@ -41,17 +41,33 @@ interface EmailConfig {
   monitoredAddresses: string[];
 }
 
-// Main model config - handles multi-turn conversations, coordination, and tool use.
-// Gemini 4 Neon through OpenRouter, routed by AI Gateway with its stored OpenRouter key.
+// Four model selections: main conversation, feedback notes, policy research and memory.
+
+// Main: Prime Foo's multi-turn coordination, tool use and policy replies.
+const MAIN_MODEL: LLMModelConfig = {
+  model: "@cf/zai-org/glm-5.3",
+  temperature: 0,
+  maxOutputTokens: 16384,
+};
+
+// Feedback notes: PaceFoo's notes, which Prime Foo sends verbatim.
+// Gemini 4 Neon through AI Gateway, billed to Unified Billing credits.
 // Temperature 1 follows Google's guidance for Gemini 3+ models; lower values can cause looping.
-const ORCHESTRATOR_CONFIG: LLMModelConfig = {
-  model: "openrouter/google/gemini-4-neon",
+const FEEDBACK_NOTES_MODEL: LLMModelConfig = {
+  model: "google/gemini-4-neon",
   temperature: 1,
   maxOutputTokens: 16384,
 };
 
-// Specialist config - focused document Q&A, selection, and generation.
-const SPECIALIST_CONFIG: LLMModelConfig = {
+// Research: leave, DOAD and QR&O document reading and cited answers for Prime Foo.
+const RESEARCH_MODEL: LLMModelConfig = {
+  model: "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+  temperature: 0,
+  maxOutputTokens: 16384,
+};
+
+// Memory: MemoryFoo's update-or-unchanged decision after successful replies.
+const MEMORY_MODEL: LLMModelConfig = {
   model: "@cf/zai-org/glm-5.3",
   temperature: 0,
   maxOutputTokens: 16384,
@@ -72,12 +88,12 @@ export function createConfig(_env?: Env, overrides?: Partial<AppConfig>): AppCon
   };
 
   const defaultModels = {
-    primeFoo: { ...ORCHESTRATOR_CONFIG },
-    leaveFoo: { ...SPECIALIST_CONFIG },
-    paceFoo: { ...SPECIALIST_CONFIG },
-    doadFoo: { ...SPECIALIST_CONFIG },
-    qroFoo: { ...SPECIALIST_CONFIG },
-    memoryFoo: { ...SPECIALIST_CONFIG },
+    primeFoo: { ...MAIN_MODEL },
+    paceFoo: { ...FEEDBACK_NOTES_MODEL },
+    leaveFoo: { ...RESEARCH_MODEL },
+    doadFoo: { ...RESEARCH_MODEL },
+    qroFoo: { ...RESEARCH_MODEL },
+    memoryFoo: { ...MEMORY_MODEL },
   };
 
   return {

@@ -1,18 +1,18 @@
 /**
  * tests/unit/BaseAgent.test.ts
  *
- * Unit tests for BaseAgent OpenAI Responses and OpenRouter provider routing
+ * Unit tests for BaseAgent OpenAI Responses and Google Gemini provider routing
  *
  * Tests:
  * - GPT-5.6 reasoning and zero-data-retention provider options
- * - OpenRouter chat routing and reasoning options
+ * - Google Gemini routing and thinking options
  * - Cloudflare AI binding/Gateway transport construction
  * - Text generation call options and safe logging
  */
 
+import { createGoogleGenerativeAI as createRealGoogle } from "@ai-sdk/google";
 import { createOpenAI as createRealOpenAI } from "@ai-sdk/openai";
-import { createOpenRouter as createRealOpenRouter } from "@openrouter/ai-sdk-provider";
-import { APICallError, RetryError } from "ai";
+import { APICallError, generateText, RetryError } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createGatewayFetch as createRealGatewayFetch } from "workers-ai-provider/gateway";
@@ -26,9 +26,17 @@ import { Logger } from "../../src/Logger";
 
 const mockCreateGatewayFetch = vi.fn<typeof createRealGatewayFetch>();
 const mockCreateOpenAI = vi.fn<typeof createRealOpenAI>();
-const mockCreateOpenRouter = vi.fn<typeof createRealOpenRouter>();
+const mockCreateGoogle = vi.fn<typeof createRealGoogle>();
 const mockGenerateText = vi.fn();
 const testModel = createRealOpenAI({ apiKey: "unused" }).responses("test");
+
+// Gateway entry fields this suite inspects on a Google AI Studio request.
+interface GatewayEntry {
+  provider: string;
+  endpoint: string;
+  headers: Record<string, string>;
+  query: { generationConfig?: { thinkingConfig?: { thinkingLevel?: string } } };
+}
 
 /** Exposes BaseAgent generation wrappers for observable logging assertions. */
 class TestBaseAgent extends BaseAgent {
@@ -48,7 +56,7 @@ describe("BaseAgent OpenAI Responses routing", () => {
   beforeEach(() => {
     mockCreateGatewayFetch.mockReset().mockReturnValue(vi.fn());
     mockCreateOpenAI.mockReset();
-    mockCreateOpenRouter.mockReset();
+    mockCreateGoogle.mockReset();
     mockGenerateText.mockReset();
   });
 
@@ -91,7 +99,7 @@ describe("BaseAgent OpenAI Responses routing", () => {
     const result = createModel(env, "openai/gpt-5.6-terra", {
       createGatewayFetch: mockCreateGatewayFetch,
       createOpenAI: mockCreateOpenAI,
-      createOpenRouter: mockCreateOpenRouter,
+      createGoogleGenerativeAI: mockCreateGoogle,
     });
 
     expect(result).toBe(responsesModel);
@@ -106,61 +114,66 @@ describe("BaseAgent OpenAI Responses routing", () => {
     expect(responses).toHaveBeenCalledWith("gpt-5.6-terra");
   });
 
-  it("sets high reasoning for OpenRouter models", () => {
-    expect(createProviderOptions("openrouter/google/gemini-4-neon")).toEqual({
-      openrouter: { reasoning: { effort: "high" } },
+  it("sets high thinking for Google models", () => {
+    expect(createProviderOptions("google/gemini-4-neon")).toEqual({
+      google: { thinkingConfig: { thinkingLevel: "high" } },
     });
   });
 
-  it("builds an OpenRouter chat model through the Worker AI Gateway binding", () => {
+  it("builds a native Gemini model through the Worker AI Gateway binding without a key", () => {
     const env = createMockEnv();
     const gatewayFetch = createRealGatewayFetch({ binding: env.AI, gateway: "test" });
-    const openrouter = createRealOpenRouter({ apiKey: "unused" });
-    const chatModel = openrouter.chat("google/gemini-4-neon");
-    const chat = vi.spyOn(openrouter, "chat").mockReturnValue(chatModel);
     mockCreateGatewayFetch.mockReturnValueOnce(gatewayFetch);
-    mockCreateOpenRouter.mockReturnValueOnce(openrouter);
+    mockCreateGoogle.mockImplementationOnce(createRealGoogle);
 
-    const result = createModel(env, "openrouter/google/gemini-4-neon", {
+    const result = createModel(env, "google/gemini-4-neon", {
       createGatewayFetch: mockCreateGatewayFetch,
       createOpenAI: mockCreateOpenAI,
-      createOpenRouter: mockCreateOpenRouter,
+      createGoogleGenerativeAI: mockCreateGoogle,
     });
 
-    expect(result).toBe(chatModel);
-    expect(mockCreateGatewayFetch).toHaveBeenCalledWith({
-      binding: env.AI,
-      gateway: "caf-gpt",
-      byok: false,
-    });
-    expect(mockCreateOpenRouter).toHaveBeenCalledWith({ apiKey: "unused", fetch: gatewayFetch });
-    expect(chat).toHaveBeenCalledWith("google/gemini-4-neon");
+    expect(result).toMatchObject({ modelId: "gemini-4-neon", provider: "google.generative-ai" });
+    expect(mockCreateGatewayFetch).toHaveBeenCalledWith({ binding: env.AI, gateway: "caf-gpt" });
+    expect(mockCreateGoogle).toHaveBeenCalledWith({ apiKey: "unused", fetch: gatewayFetch });
     expect(mockCreateOpenAI).not.toHaveBeenCalled();
   });
 
-  it("forwards the OPENROUTER_TOKEN secret as a BYOK key when configured", () => {
-    const env = Object.assign(createMockEnv(), { OPENROUTER_TOKEN: "test-token" });
-    const gatewayFetch = createRealGatewayFetch({ binding: env.AI, gateway: "test" });
-    const openrouter = createRealOpenRouter({ apiKey: "unused" });
-    vi.spyOn(openrouter, "chat").mockReturnValue(openrouter.chat("google/gemini-4-neon"));
-    mockCreateGatewayFetch.mockReturnValueOnce(gatewayFetch);
-    mockCreateOpenRouter.mockReturnValueOnce(openrouter);
+  it("sends Gemini requests to the gateway's Google AI Studio route without a provider key", async () => {
+    const env = createMockEnv();
 
-    createModel(env, "openrouter/google/gemini-4-neon", {
-      createGatewayFetch: mockCreateGatewayFetch,
-      createOpenAI: mockCreateOpenAI,
-      createOpenRouter: mockCreateOpenRouter,
+    const gatewayRun = vi.fn(
+      async (_entries: GatewayEntry[]) =>
+        new Response(
+          JSON.stringify({
+            candidates: [
+              { content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" },
+            ],
+            usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+          }),
+          { headers: { "content-type": "application/json" } }
+        )
+    );
+
+    const gateway = vi.fn(() => ({ run: gatewayRun }));
+
+    Object.assign(env.AI, { gateway });
+
+    const result = await generateText({
+      model: createModel(env, "google/gemini-4-neon"),
+      providerOptions: createProviderOptions("google/gemini-4-neon"),
+      prompt: "Say ok.",
     });
 
-    expect(mockCreateGatewayFetch).toHaveBeenCalledWith({
-      binding: env.AI,
-      gateway: "caf-gpt",
-      byok: true,
-    });
-    expect(mockCreateOpenRouter).toHaveBeenCalledWith({
-      apiKey: "test-token",
-      fetch: gatewayFetch,
-    });
+    const entry = gatewayRun.mock.calls[0]?.[0][0];
+
+    expect(result.text).toBe("ok");
+    expect(gateway).toHaveBeenCalledWith("caf-gpt");
+    expect(entry?.provider).toBe("google-ai-studio");
+    expect(entry?.endpoint).toContain("models/gemini-4-neon:generateContent");
+    expect(Object.keys(entry?.headers ?? {}).map((name) => name.toLowerCase())).not.toContain(
+      "x-goog-api-key"
+    );
+    expect(entry?.query.generationConfig?.thinkingConfig?.thinkingLevel).toBe("high");
   });
 
   it("preserves Responses options for text generation", async () => {
