@@ -125,6 +125,8 @@ body {
 }
 .a-stampcell {
   position: relative;
+  padding-right: 16rem;
+  min-height: 6.5rem;
 }
 .a-stamp {
   position: absolute;
@@ -312,8 +314,14 @@ body {
     display: inline;
     margin-right: 0.4rem;
   }
+  .a-stampcell {
+    padding-right: 0.6rem;
+  }
   .a-stamp {
-    font-size: 1.1rem;
-    right: 0.8rem;
+    position: static;
+    display: inline-block;
+    margin: 0.7rem 0 0.4rem 0.4rem;
+    transform: rotate(-6deg);
+    font-size: 1.2rem;
   }
 }
