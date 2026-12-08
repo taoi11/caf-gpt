@@ -71,7 +71,7 @@ AI SDK tool inputs are validated with Zod schemas:
 
 - Prime Foo defines its tool input schemas inline in `AgentCoordinator`.
 - `ToolReadingAgent` defines both tool schemas inline, checks read IDs against the index before loading R2, and checks submitted source IDs against the successful reads.
-- `MemoryFooAgent` requires one supported decision from `generateText()`: `MemoryUpdateToolInputSchema` and `MemoryUnchangedToolInputSchema` in `src/schemas.ts` require a non-blank `content` narrative and reject unexpected keys. An unsupported tool in any step invalidates the entire decision.
+- `MemoryFooAgent` requires one supported decision from `generateText()`, and its two tool inputs in `src/schemas.ts` are different contracts: `MemoryUpdateToolInputSchema` requires a non-blank `content` narrative and, being `z.object`, strips any extra keys; `MemoryUnchangedToolInputSchema` is a `z.strictObject({})`, so the unchanged decision takes no keys at all and any key (including `content`) fails validation. An unsupported tool in any step invalidates the entire decision.
 - AI SDK validates tool inputs before execution; agents additionally validate recognized tool names and domain-specific values.
 
 ### Strict Failure Mode (No Degraded State Within Logic Modules)
