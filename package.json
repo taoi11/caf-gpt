@@ -1,40 +1,42 @@
 {
+  "name": "caf-gpt",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy --minify",
-    "types": "wrangler types --env-interface CloudflareBindings",
-    "types:check": "wrangler types --check --env-interface CloudflareBindings",
     "cf-typegen": "wrangler types --env-interface CloudflareBindings",
-    "compile": "tsc --noEmit",
-    "test": "vitest --run --reporter=dot --silent && vitest --run --config vitest.workers.config.mts --reporter=dot --silent",
+    "types": "npm run cf-typegen",
+    "types:check": "node tools/check-types.mjs",
+    "format": "biome format --write .",
+    "lint": "oxlint --type-aware && node tools/oxlint/run-anti-slop.mjs",
+    "lint:fix": "oxlint --type-aware --fix && node tools/oxlint/run-anti-slop.mjs --fix",
+    "test": "vitest run --project unit && vitest run --project workers",
+    "test:verbose": "vitest run --project unit --reporter=verbose && vitest run --project workers --reporter=verbose",
     "test:watch": "vitest",
-    "test:verbose": "vitest --run && vitest --run --config vitest.workers.config.mts",
-    "lint": "oxlint",
-    "lint:fix": "oxlint --fix",
-    "format": "biome format --write ."
+    "compile": "tsc --noEmit"
   },
   "dependencies": {
-    "@ai-sdk/google": "^3.0.152",
-    "@ai-sdk/openai": "^3.0.48",
-    "agents": "^0.14.1",
+    "@ai-sdk/google": "^2.0.52",
+    "@ai-sdk/openai": "^3.0.70",
     "ai": "^6.0.116",
-    "domhandler": "^5.0.3",
-    "html-to-text": "^9.0.5",
-    "htmlparser2": "^8.0.2",
-    "postal-mime": "^2.4.4",
-    "workers-ai-provider": "^3.3.1",
-    "zod": "^4.2.1"
+    "agents": "^0.14.1",
+    "html-to-text": "^9.0.7",
+    "htmlparser2": "^10.1.0",
+    "postal-mime": "^2.7.6",
+    "workers-ai-provider": "^3.1.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.3.10",
-    "@cloudflare/vitest-pool-workers": "^0.16.12",
-    "@oxlint/plugins": "1.78.0",
-    "@types/html-to-text": "^9.0.4",
-    "@types/node": "^25.0.3",
-    "@vitest/coverage-v8": "^4.1.8",
-    "oxlint": "1.78.0",
+    "@biomejs/biome": "^2.4.14",
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@types/node": "^25.9.12",
+    "@vitest/coverage-v8": "^4.1.12",
+    "oxlint": "^1.65.0",
+    "oxlint-tsgolint": "^1.65.0",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.8",
-    "wrangler": "^4.57.0"
+    "vitest": "^4.1.12",
+    "wrangler": "^4.172.0"
   }
 }
