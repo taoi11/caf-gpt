@@ -21,8 +21,11 @@ npm run test:watch   # Run tests in watch mode
 npm run compile     # Run TypeScript type checking
 npm run dev         # Run local dev server with wrangler
 npm run deploy      # Deploy to production (--minify enabled)
-wrangler types --env-interface CloudflareBindings  # Generate TypeScript types
+npm run types       # Regenerate worker-configuration.d.ts (also `npm run cf-typegen`)
+npm run types:check # Fail when the committed generated types are stale
 ```
+
+There are no GitHub Actions workflows. Quality gates are the local commands above plus the pre-commit hook (`.githooks/pre-commit`, runs `npm run lint`; enable it once per clone with `git config core.hooksPath .githooks`).
 
 ### Development Philosophy
 
@@ -60,7 +63,7 @@ Emails are processed through **Cloudflare Email Workers**:
   - PaceFooAgent loads competencies from R2 (`paceNote/{rank}.md`) and generates feedback.
   - Rank files: `cpl.md`, `mcpl.md`, `sgt.md`, `wo.md`.
 - **Circuit breaker**: Prime Foo reserves at most 3 tool calls per email across both tools, including calls made in parallel during the same model step. `prepareStep` sets `toolChoice: "none"` once the budget is used, and `stopWhen: [stepCountIs(4), stopOnToolError]` bounds the loop and stops after the first failed tool step without retrying it. A run that ends on a tool call, truncates its answer, or returns blank text after tool work fails to the error-reply boundary; a clean, tool-free stop without text still deliberately declines to send a reply.
-- `MemoryFooAgent` runs from `UserAgent` around the main response path to update user memory after successful replies.
+- `MemoryFooAgent` runs after the reply is accepted: `UserAgent` schedules the durable `runMemoryUpdate` job (idempotent, 3 attempts, 1-minute delay), so the memory decision never blocks or fails the reply. Its cap and retention rules live in `src/agents/memoryPolicy.ts` (8,000 characters, 10 retained versions, 90-day version retention).
 
 ### Tool Input Validation with Zod
 
@@ -68,7 +71,7 @@ AI SDK tool inputs are validated with Zod schemas:
 
 - Prime Foo defines its tool input schemas inline in `AgentCoordinator`.
 - `ToolReadingAgent` defines both tool schemas inline, checks read IDs against the index before loading R2, and checks submitted source IDs against the successful reads.
-- `MemoryFooAgent` requires one supported decision from `generateText()`: `MemoryUpdateToolInputSchema` requires a non-blank narrative and `MemoryUnchangedToolInputSchema` rejects unexpected keys. An unsupported tool in any step invalidates the entire decision.
+- `MemoryFooAgent` requires one supported decision from `generateText()`, and its two tool inputs in `src/schemas.ts` are different contracts: `MemoryUpdateToolInputSchema` requires a non-blank `content` narrative and, being `z.object`, strips any extra keys; `MemoryUnchangedToolInputSchema` is a `z.strictObject({})`, so the unchanged decision takes no keys at all and any key (including `content`) fails validation. An unsupported tool in any step invalidates the entire decision.
 - AI SDK validates tool inputs before execution; agents additionally validate recognized tool names and domain-specific values.
 
 ### Strict Failure Mode (No Degraded State Within Logic Modules)
@@ -110,10 +113,10 @@ The codebase uses **Vercel AI SDK** (`ai` + `workers-ai-provider`) with native W
 
 ### Simple Sub-Agents (One-Call)
 
-1. Create agent class in `src/agents/sub-agents/your_agent.ts`
-2. Implement `research(request: ResearchRequest): Promise<string>` method
-3. Add prompt file: `public/prompts/your_agent.md`
-4. Add model config: add `yourAgent` to `LLMConfig.models` in `src/config.ts`
+1. Create agent class in `src/agents/sub-agents/YourFooAgent.ts` extending `BaseAgent` (`src/agents/utils/BaseAgent.ts`), and export it from `src/agents/sub-agents/index.ts`
+2. Implement `research(request: ResearchRequest): Promise<string>`, where `ResearchRequest` is `{ question: string }` (`src/types.ts`)
+3. Add prompt file: `public/prompts/your_foo_research.md`
+4. Add model config: add `yourFoo` to `LLMConfig.models` in `src/config.ts`
 
 ### Indexed Tool-Reading Agents (One Call)
 
@@ -130,7 +133,7 @@ The current policy prompt assets are `doad_foo_tool_reader.md`, `qro_foo_tool_re
 
 ### Registering Agents
 
-After creating any new tool-backed agent class, instantiate it in `AgentCoordinator.create()` and wire it into the relevant AI SDK tool:
+After creating any new tool-backed agent class, instantiate it in the `AgentCoordinator.create()` factory (its private constructor takes one parameter per sub-agent) and wire it into the relevant AI SDK tool:
 
 ```typescript
 const yourAgent = new YourAgent(env, config);
@@ -147,16 +150,16 @@ tools: {
 
 ### Testing Conventions
 
-- Use Vitest for testing with mocking
-- Test agent logic with mock LLM responses (see `tests/unit/PaceFooAgent.test.ts`)
-- Test email components with mocks (see `tests/integration/EmailHandler.test.ts`)
-- Test validators (see `tests/unit/EmailValidator.test.ts`)
-- Circuit breaker tests verify max LLM call limits
-- LLM mocks use `vi.hoisted()` pattern for proper ES module mocking
+- Two Vitest projects, both run by `npm run test`: `tests/unit/**` in a Node environment (`vitest.config.ts`) and `tests/workers/**` on the real Workers runtime (`vitest.workers.config.mts`, `@cloudflare/vitest-pool-workers`). The unit project runs first and a failure stops the script before the Workers project.
+- Use Vitest with `vi.fn()` and `vi.spyOn()`. `vi.mock()` is banned by the vendored `anti-slop/no-module-mocking` rule: replace dependencies through the real injection seams (`AgentCoordinatorDependencies`, `BaseAgentDependencies`, `AgentCoordinator.create(env, config, dependencies)`) or shared fixtures (`tests/mocks/`, `tests/workers/fixtures.ts`).
+- Test agent logic with stubbed LLM responses (see `tests/unit/PaceFooAgent.test.ts`); test email components (see `tests/unit/HtmlEmailComposer.test.ts`, `tests/unit/QuotedHistory.test.ts`) and validators (see `tests/unit/EmailValidator.test.ts`).
+- `tests/setup.ts` clears the `DocumentRetriever` cache before every unit test, so tests never share R2 cache state.
+- Circuit breaker tests verify max LLM call limits (see `tests/unit/AgentCoordinator.test.ts`).
+- `vitest.config.ts` configures 60% coverage thresholds, but no npm script passes `--coverage`, so they are not enforced by any command; run `npx vitest run --coverage` when coverage matters.
 
 ### Build & Type Checking
 
-Build and type-checking are handled by TypeScript compiler during `wrangler deploy --minify`.
+`npm run compile` (`tsc --noEmit`) type-checks the Worker and the tests; `wrangler deploy --minify` bundles without a separate type-check step, so run `compile` before deploying. `tsconfig.json` excludes `tools/`, so the vendored Oxlint plugin sources are not type-checked by that command. `npm run types:check` verifies the committed `worker-configuration.d.ts` still matches `wrangler.jsonc`; regenerate it with `npm run types` after changing bindings.
 
 ### Cloudflare Email Binding
 
@@ -191,7 +194,7 @@ The `EMAIL` `send_email` binding permits only `agent@caf-gpt.com` and `pacenote@
 - To rebuild or change the quoted history, its learned Sent zone or its sanitizer, follow `.agents/skills/outlook-quoted-reply/SKILL.md`
 - Reply bodies (HTML and text) are the agent answer plus signature, then Outlook-style quoted history built by `src/email/components/QuotedHistory.ts` from the inbound email itself (its body already carries the earlier chain, so every level carries forward; nothing is rebuilt from storage). Layout: HTML gets a spacer, Outlook's `border-top:solid #E1E1E1 1.0pt` div with bold `From:` (`Name <address>`), `Sent:` (`October 28, 2026 11:29 AM`, no weekday, as Outlook writes it, in the user's learned UTC offset; see the Sent-zone bullet below), `To:` (`; `-joined), `Cc:` (only when present) and `Subject:` lines, then the inbound HTML body through an allowlist sanitizer (scripts, styles, forms, frames, media, comments and the inbound html/head/body wrappers removed; event handlers, non-http(s)/mailto/tel links, non-http(s)/raster-data images dropped; inline CSS kept only per declaration from a property allowlist plus `mso-*`, with values free of escapes, comments and at-rules and no functions except rgb/rgba/hsl/hsla, so url()/image-set()/expression() never survive), or the escaped text body as `MsoNormal` paragraphs when there is no HTML part; text gets a 32-underscore rule, the same header lines, a blank line and the inbound text body. All header values are escaped and folded to one line. No fallbacks: a missing header set, sender or real `Date` header (or a sanitizer failure) logs `Quoted history build failed` with a fixed `quoteFailureReason` (`quote_missing_headers` | `quote_missing_sender` | `quote_missing_date` | `quote_sanitize_failed`) and throws `QuotedHistoryError` (an `EmailCompositionError`) before `sendEmail()`, so the funny composition error reply goes out instead of a quoteless reply and the outcome `reason` is the same fixed code. Generic error replies stay text-only, sender-only and unquoted (they do not use the composer, so a quote failure can never suppress them). The reply-accepted log carries only `quotedHistoryIncluded`, `quotedHtml`, `quoteSourceBytes` and `quoteRemovedNodes` via `toLoggableQuoteDiagnostics` in `LogRedaction.ts`. Threading headers are unaffected. Subjects get exactly one `Re: ` prefix (`normalizeReplySubject()`); reply IDs follow the Email Threading Headers rules above; `Date` is platform-generated by Email Service
 - Outlook/Exchange groups conversations by `Thread-Index` (MS-OXOMSG PidTagConversationIndex), not RFC 5322 headers: normal replies to an email that carries a valid `Thread-Index` (folding whitespace ignored; current and legacy Outlook 2007-2019 header FILETIME layouts) get a child index (parent + one 5-byte response level) and `Thread-Topic` (inbound Thread-Topic, else subject without reply prefixes; printable ASCII only) via `src/email/utils/OutlookThreading.ts`. No inbound index means no Thread-* headers. Values are never logged; the reply-accepted log carries only booleans: `outlookThreaded`, plus `threadTopicPresent`, `threadTopicMatches` (Exchange keeps the RFC 2047-decoded inbound Thread-Topic as the conversation topic in every MIME header order, per MS-OXCMAIL 2.2.3.2.6.3: the one-prefix-normalized subject equals it, or a subject Exchange cannot normalize ends with it; case/whitespace-insensitive) and `subjectHasTag` (a `[TAG]` with any Unicode letter, or CAUTION:/EXTERNAL:-style prefix before or after Re:/FW:) from `src/email/utils/ThreadTopicDiagnostics.ts`. These diagnostics never change sending or headers
-- Sent-zone learning (`src/agents/utils/SentTimeZone.ts`, parser `src/email/utils/QuotedSentLine.ts`): each normal reply's real UTC send time (captured just before `sendEmail()`) is stored in UserAgent DO SQLite (`cafgpt_reply_sent_times`) keyed by the Message-ID `sendEmail()` returns. On the next inbound email, the topmost quoted header block (the one the user's own Outlook wrote; English `From`/`Sent`/`Date` or French `De`/`Envoyé`/`Date` labels, English or French month/day names, 12- or 24-hour clock, plain-text part first, then the HTML part converted to text) is used only when its From is CAF-GPT (display name or one of our addresses, as `Name`, `Name <addr>`, a bare or `mailto:` address, or the `Name (addr)` text html-to-text writes for a linked sender; nothing looser). Its zone-less Sent: time minus the stored send time of the `In-Reply-To` message (else the single consistent `References` match), rounded to 15 minutes, is the offset (rejected beyond 5 minutes of skew or outside UTC-12..+14). A learned offset formats the new block and is saved per user (`cafgpt_sent_offset`, one row). With no quoted CAF-GPT block the saved offset is used, else America/Edmonton. A quoted CAF-GPT Sent: line that teaches nothing is log-only, not blocking: `Quoted Sent time zone not learned` at error level with a fixed `quoteSentReason` (`quoted_sent_unparseable` | `quoted_sent_no_record` | `quoted_sent_unmatched` | `quoted_sent_ambiguous` | `quoted_sent_storage_failed`), and the reply still goes out with the saved offset or Edmonton. The reply-accepted log adds `quoteSentZoneSource` (`learned` | `saved` | `default`), `quoteSentOffsetMinutes`, `quoteSentLineFound`, `quoteSentReason` (via `toLoggableSentZoneDiagnostics`) and `sentTimeRecorded`. Never store or log quoted text, quoted times, addresses or Message-IDs in logs; only Message-IDs, send times and the offset are stored, pruned at ThreadHistory's 30-day retention by the same daily schedule
+- Sent-zone learning (`src/agents/utils/SentTimeZone.ts`, parser `src/email/utils/QuotedSentLine.ts`): each normal reply's real UTC send time (captured just before `sendEmail()` in `UserAgent`) is stored in UserAgent DO SQLite (`cafgpt_reply_sent_times`) keyed by the Message-ID `sendEmail()` returns. On the next inbound email, the topmost quoted header block (the one the user's own Outlook wrote; English `From`/`Sent`/`Date` or French `De`/`Envoyé`/`Date` labels, English or French month/day names, 12- or 24-hour clock, plain-text part first, then the HTML part converted to text) is used only when its From is CAF-GPT (display name or one of our addresses, as `Name`, `Name <addr>`, a bare or `mailto:` address, or the `Name (addr)` text html-to-text writes for a linked sender; nothing looser). Its zone-less Sent: time minus the stored send time of the `In-Reply-To` message (else the single consistent `References` match), rounded to 15 minutes, is the offset (rejected beyond 5 minutes of skew or outside UTC-12..+14). A learned offset formats the new block and is saved per user (`cafgpt_sent_offset`, one row). With no quoted CAF-GPT block the saved offset is used, else America/Edmonton. A quoted CAF-GPT Sent: line that teaches nothing is log-only, not blocking: `Quoted Sent time zone not learned` at error level with a fixed `quoteSentReason` (`quoted_sent_unparseable` | `quoted_sent_no_record` | `quoted_sent_unmatched` | `quoted_sent_ambiguous` | `quoted_sent_storage_failed`), and the reply still goes out with the saved offset or Edmonton. The reply-accepted log adds `quoteSentZoneSource` (`learned` | `saved` | `default`), `quoteSentOffsetMinutes`, `quoteSentLineFound`, `quoteSentReason` (via `toLoggableSentZoneDiagnostics`) and `sentTimeRecorded`. Never store or log quoted text, quoted times, addresses or Message-IDs in logs; only Message-IDs, send times and the offset are stored, pruned at ThreadHistory's 30-day retention by the same daily schedule
 - Prior-turn context for Prime Foo is kept in UserAgent DO SQLite (`src/agents/utils/ThreadHistory.ts`, 30-day retention, 20 turns / 20,000 chars): each answered turn is stored as our reply text plus the inbound `formatQuotedContent()` block and appended to the context of the next email in the same thread (matched by References/In-Reply-To, including our outbound Message-ID). Turn storage, alias updates and pruning are atomic, and an existing Message-ID alias stays with its thread. Each inbound history header value is capped at 256 chars to leave room for the body; this does not affect the quoted email we send.
 
 ## Important Gotchas
