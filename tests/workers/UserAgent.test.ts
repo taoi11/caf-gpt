@@ -516,12 +516,12 @@ describe("UserAgent email processing", () => {
     ]);
     expect(first.offset).toBeUndefined();
 
-    // The user's PC is on UTC-3: Outlook quoted our 17:30Z reply as 2:30 PM (HTML part only).
+    // French Outlook on UTC-3 quoted our 17:30Z reply at 14:30, with a linked sender in the HTML part.
     const quotedHtml =
       "<div class=WordSection1><p class=MsoNormal>Thanks</p>" +
       "<div style='border:none;border-top:solid #E1E1E1 1.0pt;padding:3.0pt 0cm 0cm 0cm'>" +
-      "<p class=MsoNormal><b>From:</b> CAF-GPT &lt;agent@caf-gpt.com&gt;<br>" +
-      "<b>Sent:</b> Wednesday, October 28, 2026 2:30 PM<br>" +
+      '<p class=MsoNormal><b>De :</b> <a href="mailto:agent@caf-gpt.com">CAF-GPT</a><br>' +
+      "<b>Envoyé :</b> mercredi 28 octobre 2026 à 14 h 30<br>" +
       "<b>To:</b> Luffy &lt;sent-offset@forces.gc.ca&gt;<br>" +
       "<b>Subject:</b> Re: Leave</p></div></div>";
 
