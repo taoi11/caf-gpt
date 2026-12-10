@@ -140,7 +140,7 @@ async function fetch(request: Request, env: Env): Promise<Response> {
  * @param message - Inbound platform email message
  * @param emailRef - Random per-message correlation id
  */
-function withEmailRefHeader(
+export function withEmailRefHeader(
   message: ForwardableEmailMessage,
   emailRef: string
 ): ForwardableEmailMessage {
@@ -155,9 +155,12 @@ function withEmailRefHeader(
       return message.raw;
     },
     rawSize: message.rawSize,
+    get canBeForwarded() {
+      return message.canBeForwarded;
+    },
     setReject: (reason) => message.setReject(reason),
     forward: (rcptTo, extraHeaders) => message.forward(rcptTo, extraHeaders),
-    reply: (reply) => message.reply(reply),
+    reply: message.reply.bind(message),
   };
 }
 
