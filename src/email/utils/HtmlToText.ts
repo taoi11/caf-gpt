@@ -7,7 +7,7 @@
  * - htmlToText: Converts HTML into readable plain text using html-to-text
  */
 
-import { type HtmlToTextOptions, htmlToText as htmlToTextLib } from "html-to-text";
+import { compile, type HtmlToTextOptions } from "html-to-text";
 
 const DEFAULT_HTML_TO_TEXT_OPTIONS: HtmlToTextOptions = {
   wordwrap: false,
@@ -23,6 +23,8 @@ const DEFAULT_HTML_TO_TEXT_OPTIONS: HtmlToTextOptions = {
   ],
 };
 
+let convert: ReturnType<typeof compile> | undefined;
+
 /**
  * Converts HTML content into a plain-text approximation suitable for:
  * - extracting content from HTML-only inbound emails
@@ -34,7 +36,7 @@ export function htmlToText(html: string): string {
   }
 
   try {
-    const text = htmlToTextLib(html, DEFAULT_HTML_TO_TEXT_OPTIONS);
+    const text = (convert ??= compile(DEFAULT_HTML_TO_TEXT_OPTIONS))(html);
 
     return text.replace(/\n{3,}/g, "\n\n").trim();
   } catch {

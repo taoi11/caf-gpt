@@ -28,9 +28,12 @@
  * - renderElement: Serializes one element (dropped, unwrapped, or kept with safe attributes)
  */
 
-import type { ChildNode, Element } from "domhandler";
 import { parseDocument } from "htmlparser2";
 import type { Address } from "postal-mime";
+
+type ChildNode = ReturnType<typeof parseDocument>["children"][number];
+
+type Element = Extract<ChildNode, { type: "tag" | "script" | "style" }>;
 
 /** Default time zone of the quoted Sent: line, used only until the user's offset is known. */
 export const OUTLOOK_SENT_TIME_ZONE = "America/Edmonton";
