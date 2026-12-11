@@ -31,6 +31,7 @@ There are no GitHub Actions workflows. Quality gates are the local commands abov
 
 - **"Leroy Jenkins - We push to main"**: This is a hobby app, debugging directly on main branch is expected
 - No staging/dev environment complexity - deploy to production and fix issues there
+- **Official docs first**: pick the implementation route the platform or framework's current official documentation supports before adding workarounds or custom glue, because supported routes keep working across upgrades.
 
 ## Agent Architecture Patterns
 
