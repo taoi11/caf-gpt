@@ -125,7 +125,7 @@ For agents that answer from indexed documents (like `DoadFooAgent` and `QroFooAg
 
 1. Create an agent class extending `ToolReadingAgent`.
 2. Configure its category, model key, prompt name, `indexVariableName`, and `readLimits`.
-3. Implement `getIndexContent()` (or set `indexFile`) and `readLimits`.
+3. Implement `getIndexContent()` (or set `indexFile`) and `formatDocumentTag()`.
 4. Rely on `parseManifestIndex` / `parseManifestRows` / `parseManifestTable` for the shared `| Id | Title | File |` allowlist; identifiers are validated before any R2 read, and skipped rows are counted.
 5. Add one tool-reader prompt such as `public/prompts/doad_foo_tool_reader.md` or `public/prompts/qro_foo_tool_reader.md`. The model chooses files, reads them with `read_file`, and calls `submit_answer` in the same `generateText()` run.
 6. Add model config in `src/config.ts`.
@@ -253,9 +253,9 @@ Every TypeScript module must have a JSDoc comment block at the **very top** that
  *
  * Top-level declarations:
  * - BaseAgent: Base agent with AI SDK integration and template-based prompts
+ * - createModel: Creates AI model via AI Gateway provider
  * - callLangChain: Backward-compatible wrapper for plain text model calls
  * - callLangChainStructured: Backward-compatible wrapper for structured model calls
- * - createModel: Creates AI model via AI Gateway provider
  */
 ```
 
