@@ -18,7 +18,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createGatewayFetch as createRealGatewayFetch } from "workers-ai-provider/gateway";
 import { createMockEnv } from "../mocks";
 
-import { BaseAgent, createModel, createProviderOptions } from "../../src/agents/utils/BaseAgent";
+import {
+  BaseAgent,
+  createModel,
+  createProviderOptions,
+  createNeonCatalogFetch,
+} from "../../src/agents/utils/BaseAgent";
 import { PromptManager } from "../../src/agents/utils/PromptManager";
 import { createConfig } from "../../src/config";
 import { AgentTimeoutError, AgentValidationError } from "../../src/errors";
@@ -29,14 +34,6 @@ const mockCreateOpenAI = vi.fn<typeof createRealOpenAI>();
 const mockCreateGoogle = vi.fn<typeof createRealGoogle>();
 const mockGenerateText = vi.fn();
 const testModel = createRealOpenAI({ apiKey: "unused" }).responses("test");
-
-// Gateway entry fields this suite inspects on a Google AI Studio request.
-interface GatewayEntry {
-  provider: string;
-  endpoint: string;
-  headers: Record<string, string>;
-  query: { generationConfig?: { thinkingConfig?: { thinkingLevel?: string } } };
-}
 
 /** Exposes BaseAgent generation wrappers for observable logging assertions. */
 class TestBaseAgent extends BaseAgent {
@@ -122,8 +119,6 @@ describe("BaseAgent OpenAI Responses routing", () => {
 
   it("builds a native Gemini model through the Worker AI Gateway binding without a key", () => {
     const env = createMockEnv();
-    const gatewayFetch = createRealGatewayFetch({ binding: env.AI, gateway: "test" });
-    mockCreateGatewayFetch.mockReturnValueOnce(gatewayFetch);
     mockCreateGoogle.mockImplementationOnce(createRealGoogle);
 
     const result = createModel(env, "google/gemini-4-neon", {
@@ -133,16 +128,19 @@ describe("BaseAgent OpenAI Responses routing", () => {
     });
 
     expect(result).toMatchObject({ modelId: "gemini-4-neon", provider: "google.generative-ai" });
-    expect(mockCreateGatewayFetch).toHaveBeenCalledWith({ binding: env.AI, gateway: "caf-gpt" });
-    expect(mockCreateGoogle).toHaveBeenCalledWith({ apiKey: "unused", fetch: gatewayFetch });
+    expect(mockCreateGatewayFetch).not.toHaveBeenCalled();
+    expect(mockCreateGoogle).toHaveBeenCalledWith({
+      apiKey: "unused",
+      fetch: expect.any(Function),
+    });
     expect(mockCreateOpenAI).not.toHaveBeenCalled();
   });
 
-  it("sends Gemini requests to the gateway's Google AI Studio route without a provider key", async () => {
+  it("sends Neon native JSON through the catalog binding with Vertex and no credentials", async () => {
     const env = createMockEnv();
 
-    const gatewayRun = vi.fn(
-      async (_entries: GatewayEntry[]) =>
+    const run = vi.fn(
+      async () =>
         new Response(
           JSON.stringify({
             candidates: [
@@ -154,26 +152,173 @@ describe("BaseAgent OpenAI Responses routing", () => {
         )
     );
 
-    const gateway = vi.fn(() => ({ run: gatewayRun }));
+    const gateway = vi.fn();
 
-    Object.assign(env.AI, { gateway });
+    Object.assign(env.AI, { run, gateway });
 
     const result = await generateText({
       model: createModel(env, "google/gemini-4-neon"),
       providerOptions: createProviderOptions("google/gemini-4-neon"),
+      system: "Synthetic diagnostic.",
       prompt: "Say ok.",
+      temperature: 1,
+      maxOutputTokens: 16384,
+      maxRetries: 0,
     });
 
-    const entry = gatewayRun.mock.calls[0]?.[0][0];
-
     expect(result.text).toBe("ok");
-    expect(gateway).toHaveBeenCalledWith("caf-gpt");
-    expect(entry?.provider).toBe("google-ai-studio");
-    expect(entry?.endpoint).toContain("models/gemini-4-neon:generateContent");
-    expect(Object.keys(entry?.headers ?? {}).map((name) => name.toLowerCase())).not.toContain(
-      "x-goog-api-key"
+    expect(gateway).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledExactlyOnceWith(
+      "google/gemini-4-neon",
+      {
+        generationConfig: {
+          maxOutputTokens: 16384,
+          temperature: 1,
+          thinkingConfig: { thinkingLevel: "high" },
+        },
+        contents: [{ role: "user", parts: [{ text: "Say ok." }] }],
+        systemInstruction: { parts: [{ text: "Synthetic diagnostic." }] },
+      },
+      {
+        gateway: { id: "caf-gpt" },
+        extraHeaders: { "cf-aig-allowed-providers": "google-vertex-ai" },
+        returnRawResponse: true,
+        signal: undefined,
+      }
     );
-    expect(entry?.query.generationConfig?.thinkingConfig?.thinkingLevel).toBe("high");
+  });
+
+  it("preserves the native raw response, abort signal, and binding failures", async () => {
+    const env = createMockEnv();
+
+    const response = Response.json(
+      { error: { code: 403, message: "Private provider text" } },
+      { status: 403 }
+    );
+
+    const run = vi.fn().mockResolvedValue(response);
+    Object.assign(env.AI, { run });
+    const fetch = createNeonCatalogFetch(env);
+    const signal = new AbortController().signal;
+    const init = { method: "POST", body: JSON.stringify({ contents: [] }), signal };
+
+    const url =
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent";
+
+    await expect(fetch(url, init)).resolves.toBe(response);
+    expect(run.mock.lastCall?.[2].signal).toBe(signal);
+    const failure = new DOMException("Stopped", "AbortError");
+    run.mockRejectedValueOnce(failure);
+    await expect(fetch(url, init)).rejects.toBe(failure);
+    run.mockResolvedValueOnce({ candidates: [] });
+    await expect(fetch(url, init)).rejects.toThrow(AgentValidationError);
+  });
+
+  it("lets the Google SDK classify a catalog HTTP error without hiding its status", async () => {
+    const env = createMockEnv();
+
+    const run = vi.fn().mockResolvedValue(
+      Response.json(
+        {
+          error: { code: 403, message: "Provider rejected request", status: "PERMISSION_DENIED" },
+        },
+        { status: 403 }
+      )
+    );
+
+    Object.assign(env.AI, { run });
+    await expect(
+      generateText({
+        model: createModel(env, "google/gemini-4-neon"),
+        prompt: "Synthetic probe",
+        maxRetries: 0,
+      })
+    ).rejects.toMatchObject({ name: "AI_APICallError", statusCode: 403 });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["https://example.com/v1beta/models/gemini-4-neon:generateContent", "POST", "{}"],
+    [
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
+      "POST",
+      "{}",
+    ],
+    [
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent?key=unused",
+      "POST",
+      "{}",
+    ],
+    [
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent",
+      "GET",
+      "{}",
+    ],
+    [
+      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent",
+      "POST",
+      "[]",
+    ],
+  ])("rejects an unsupported Neon request before dispatch: %s %s", async (url, method, body) => {
+    const env = createMockEnv();
+    const run = vi.fn();
+    Object.assign(env.AI, { run });
+    await expect(createNeonCatalogFetch(env)(url, { method, body })).rejects.toThrow();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it("leaves other Google models on their existing native passthrough", () => {
+    const env = createMockEnv();
+    mockCreateGoogle.mockImplementationOnce(createRealGoogle);
+    createModel(env, "google/gemini-2.5-flash", {
+      createGatewayFetch: mockCreateGatewayFetch,
+      createOpenAI: mockCreateOpenAI,
+      createGoogleGenerativeAI: mockCreateGoogle,
+    });
+    expect(mockCreateGatewayFetch).toHaveBeenCalledWith({ binding: env.AI, gateway: "caf-gpt" });
+    expect(mockCreateGoogle).toHaveBeenCalledWith({
+      apiKey: "unused",
+      fetch: mockCreateGatewayFetch.mock.results[0].value,
+    });
+  });
+
+  it("logs only numeric API status and binding error codes without provider content", async () => {
+    const env = createMockEnv();
+    vi.spyOn(PromptManager.prototype, "renderPrompt").mockResolvedValue({
+      system: "system",
+      user: "q",
+    });
+    const error = vi.spyOn(Logger.getInstance(), "error");
+
+    const failure = new APICallError({
+      message: "Private provider text",
+      url: "https://private.invalid",
+      requestBodyValues: { prompt: "Private prompt" },
+      statusCode: 403,
+      responseBody: "Private response",
+    });
+
+    mockGenerateText.mockRejectedValueOnce(failure);
+
+    const agent = new TestBaseAgent(env, createConfig(env), {
+      createModel: () => testModel,
+      generateText: mockGenerateText,
+    });
+
+    await expect(agent.callText("google/gemini-4-neon")).rejects.toThrow();
+    expect(error).toHaveBeenCalledWith(
+      "AI SDK call failed",
+      expect.objectContaining({ apiStatus: 403 })
+    );
+    mockGenerateText.mockRejectedValueOnce(
+      Object.assign(new Error("7003: Private provider text"), { name: "InferenceUpstreamError" })
+    );
+    await expect(agent.callText("google/gemini-4-neon")).rejects.toThrow();
+    expect(error).toHaveBeenCalledWith(
+      "AI SDK call failed",
+      expect.objectContaining({ aiUpstreamCode: 7003 })
+    );
+    expect(JSON.stringify(error.mock.calls)).not.toContain("Private");
   });
 
   it("preserves Responses options for text generation", async () => {

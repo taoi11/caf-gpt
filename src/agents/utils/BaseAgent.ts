@@ -9,6 +9,7 @@
  * - BaseAgent: Base agent with AI SDK integration and template-based prompts
  * - createModel: Routes Workers AI, Google Gemini or OpenAI Responses models through AI Gateway
  * - createProviderOptions: Creates model-specific provider options
+ * - createNeonCatalogFetch: Sends native Neon JSON to the keyless catalog binding
  * - stopOnToolError: Stops a generation loop after a tool failure
  * - getProviderError: Gets the last provider failure when AI SDK retries wrap it
  * - isModelTimeout: Detects AI SDK and platform abort or timeout errors
@@ -26,9 +27,11 @@ import {
 } from "ai";
 import { createWorkersAI } from "workers-ai-provider";
 import { createGatewayFetch } from "workers-ai-provider/gateway";
+import { z } from "zod";
 import type { AppConfig } from "../../config";
 import { AgentAPIError, AgentTimeoutError, AgentValidationError } from "../../errors";
 import { getSafeErrorMetadata, Logger } from "../../Logger";
+import { getAiUpstreamCode } from "../../email/utils/LogRedaction";
 import { DocumentRetriever } from "../../storage/DocumentRetriever";
 import { PromptManager } from "./PromptManager";
 
@@ -59,6 +62,8 @@ const CLOUDFLARE_AI_GATEWAY = "caf-gpt";
 const OPENAI_MODEL_PREFIX = "openai/";
 const GOOGLE_MODEL_PREFIX = "google/";
 const GPT_56_MODEL_PREFIX = "openai/gpt-5.6-";
+const NEON_CATALOG_MODEL = "google/gemini-4-neon";
+const NativeJsonSchema = z.record(z.string(), z.json());
 
 // Workers AI models that accept `reasoning_effort: "high"`; other `@cf/` models may reject it.
 const WORKERS_AI_REASONING_MODELS = new Set([
@@ -82,9 +87,50 @@ export function createProviderOptions(model: string): ModelProviderOptions | und
 }
 
 /**
- * Routes models through AI Gateway: `@cf/` via the Workers AI binding, `google/<id>` via the
- * native Gemini API, anything else via OpenAI Responses. Third-party calls carry no provider key,
- * so AI Gateway bills them to the account's Unified Billing credits.
+ * Sends only Neon's nonstreaming native Generate Content JSON through catalog AI.run.
+ * The catalog selects Vertex with Cloudflare-managed credentials; SDK headers never leave here.
+ * @param env Worker bindings; returnRawResponse keeps the native Google response parser in charge.
+ */
+export function createNeonCatalogFetch(env: Env): typeof fetch {
+  return async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const bodyText = z.string().safeParse(init?.body);
+
+    if (
+      url.origin !== "https://generativelanguage.googleapis.com" ||
+      url.pathname !== "/v1beta/models/gemini-4-neon:generateContent" ||
+      url.search !== "" ||
+      url.username !== "" ||
+      url.password !== "" ||
+      url.hash !== "" ||
+      init?.method !== "POST" ||
+      !bodyText.success
+    ) {
+      throw new AgentValidationError("Unsupported Neon transport request");
+    }
+
+    const body = NativeJsonSchema.parse(JSON.parse(bodyText.data));
+
+    const response = await env.AI.run(NEON_CATALOG_MODEL, body, {
+      gateway: { id: CLOUDFLARE_AI_GATEWAY },
+      extraHeaders: { "cf-aig-allowed-providers": "google-vertex-ai" },
+      returnRawResponse: true,
+      signal: init.signal ?? undefined,
+    });
+
+    // The generated unknown-model overload omits the returnRawResponse specialization.
+    if (!(response instanceof Response)) {
+      throw new AgentValidationError("Neon binding did not return a raw response");
+    }
+
+    return response;
+  };
+}
+
+/**
+ * Routes Workers AI through its binding, Neon through the native catalog transport, other
+ * Google models through passthrough, and remaining models through OpenAI Responses.
+ * Third-party requests carry no provider key and use Unified Billing or a stored gateway key.
  */
 export function createModel(
   env: Env,
@@ -100,6 +146,13 @@ export function createModel(
       binding: env.AI,
       gateway: { id: CLOUDFLARE_AI_GATEWAY },
     })(model);
+  }
+
+  if (model === NEON_CATALOG_MODEL) {
+    return dependencies.createGoogleGenerativeAI({
+      apiKey: "unused",
+      fetch: createNeonCatalogFetch(env),
+    })("gemini-4-neon");
   }
 
   const gatewayFetch = dependencies.createGatewayFetch({
@@ -224,9 +277,15 @@ export abstract class BaseAgent {
 
       return result.text;
     } catch (error) {
+      const failure = getProviderError(error);
+      const apiStatus = APICallError.isInstance(failure) ? failure.statusCode : undefined;
+      const aiUpstreamCode = getAiUpstreamCode(failure);
+
       this.logger.error("AI SDK call failed", {
         promptName: params.promptName,
         ...getSafeErrorMetadata(error),
+        apiStatus,
+        aiUpstreamCode,
       });
 
       if (error instanceof AgentValidationError) throw error;

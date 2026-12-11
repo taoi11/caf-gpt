@@ -51,11 +51,10 @@ const MAIN_MODEL: LLMModelConfig = {
 };
 
 // Feedback notes: PaceFoo's notes, which Prime Foo sends verbatim.
-// Temporarily GLM-5.3: the native Gemini 4 Neon route (`google/gemini-4-neon`, temperature 1)
-// failed every live call through AI Gateway; restore it once that route is fixed.
+// Native Generate Content through the keyless catalog binding, pinned to Google Vertex.
 const FEEDBACK_NOTES_MODEL: LLMModelConfig = {
-  model: "@cf/zai-org/glm-5.3",
-  temperature: 0,
+  model: "google/gemini-4-neon",
+  temperature: 1,
   maxOutputTokens: 16384,
 };
 
