@@ -134,16 +134,21 @@ export function createAgentEmail(
 }
 
 /** Builds a mock top-level Email Worker message. */
-export function createRoutingMessage(from: string, headers?: Record<string, string>) {
+export function createRoutingMessage(
+  from: string,
+  headers?: Record<string, string>,
+  canBeForwarded = true
+) {
   return {
     from,
     to: "agent@caf-gpt.com",
     headers: new Headers(headers),
     raw: new ReadableStream<Uint8Array>(),
     rawSize: 0,
+    canBeForwarded,
     setReject: vi.fn<ForwardableEmailMessage["setReject"]>(),
     forward: vi.fn<ForwardableEmailMessage["forward"]>(),
-    reply: vi.fn<ForwardableEmailMessage["reply"]>(),
+    reply: vi.fn<(reply: EmailMessage | EmailReplyMessageBuilder) => Promise<EmailSendResult>>(),
   } satisfies ForwardableEmailMessage;
 }
 
