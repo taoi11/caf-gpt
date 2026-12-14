@@ -202,6 +202,13 @@ The `EMAIL` `send_email` binding permits only `agent@caf-gpt.com` and `pacenote@
 - **Prompts use caching**: `PromptManager` caches non-blank prompt assets without eviction; the fixed set of prompt names used by the app bounds the cache. Use its methods, don't read files directly.
 - **Signature appending**: `AgentCoordinator.processWithPrimeFoo()` appends the CAF-GPT signature to Prime Foo replies (includes GitHub link)
 
+## Temporary dependency overrides
+
+- **`overrides.agents["@modelcontextprotocol/sdk"] = "1.32.2"` is temporary — remove it at the first opportunity that makes it unnecessary.** It exists because `agents` currently pins the SDK with an exact range (`"1.29.0"`, no caret), which ordinary resolution cannot move, and that version carries open HIGH advisories `agents` inherits (npm reports `agents` vulnerable `via: ['@modelcontextprotocol/sdk']`). The override is scoped to the `agents` parent, so no other subtree is affected.
+- **Recheck on every `agents` update**, then remove *this* override only when ordinary resolution supplies a patched SDK or `agents` drops the dependency.
+- **Removal steps**: delete the `overrides` block, run `npm install` to regenerate the existing lockfile (a bare `npm ci` fails while the lock still records the override), then verify `npm ls @modelcontextprotocol/sdk`, `npm audit --omit=dev` and the full test suite.
+- **Keep the lockfile when installing.** Deleting `package-lock.json` floats `ai` and `@ai-sdk/openai` past known break points and re-introduces five test failures.
+
 ## Known limitations (accepted)
 
 - **B02:** Direct address normalization can misread angle brackets inside a quoted display name; parsed mail normally supplies the mailbox separately.
