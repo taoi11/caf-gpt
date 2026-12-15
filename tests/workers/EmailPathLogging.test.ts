@@ -5,7 +5,7 @@
  * - createLoggingEmail: Builds the logging fixture with a Worker-assigned ref.
  */
 
-/// <reference types="@cloudflare/vitest-pool-workers/types" />
+/// <reference types="@cloudflare/vitest-plugin/types" />
 
 import { createExecutionContext, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";

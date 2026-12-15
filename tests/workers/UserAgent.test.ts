@@ -4,7 +4,7 @@
  * - deliverReply: Runs a single successful delivery fixture and returns its sent message.
  */
 
-/// <reference types="@cloudflare/vitest-pool-workers/types" />
+/// <reference types="@cloudflare/vitest-plugin/types" />
 
 import { createExecutionContext, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
