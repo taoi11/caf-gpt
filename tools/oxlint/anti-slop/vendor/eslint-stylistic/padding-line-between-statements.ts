@@ -72,9 +72,7 @@ export interface NodeTestObject {
  * `createPaddingLineRule`) anywhere the upstream statement types are accepted.
  */
 export type PolicyStatementOption<Extra extends string = never> =
-  | StatementMatcher
-  | Extra
-  | [StatementMatcher | Extra, ...(StatementMatcher | Extra)[]];
+  StatementMatcher | Extra | [StatementMatcher | Extra, ...(StatementMatcher | Extra)[]];
 
 export type PolicyOptions<Extra extends string = never> = {
   blankLine: PaddingType;

@@ -430,18 +430,18 @@ describe("Prime Foo fail-loudly on tool errors", () => {
     });
   });
 
-  it.each([
-    "length",
-    "content-filter",
-  ] as const)("rejects an incomplete result when the SDK reports %s", async (reason) => {
-    const text = reason === "length" ? "With one important exception:" : "";
-    const model = scriptedModel(answerStep(text, reason));
-    const coordinator = await makeCoordinator(model);
+  it.each(["length", "content-filter"] as const)(
+    "rejects an incomplete result when the SDK reports %s",
+    async (reason) => {
+      const text = reason === "length" ? "With one important exception:" : "";
+      const model = scriptedModel(answerStep(text, reason));
+      const coordinator = await makeCoordinator(model);
 
-    await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toThrow(
-      AgentValidationError
-    );
-  });
+      await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toThrow(
+        AgentValidationError
+      );
+    }
+  );
 
   it("still continues to the answer step after a successful tool call", async () => {
     let modelCalls = 0;
