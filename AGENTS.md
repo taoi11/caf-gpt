@@ -150,7 +150,7 @@ tools: {
 
 ### Testing Conventions
 
-- Two Vitest projects, both run by `npm run test`: `tests/unit/**` in a Node environment (`vitest.config.ts`) and `tests/workers/**` on the real Workers runtime (`vitest.workers.config.mts`, `@cloudflare/vitest-pool-workers`). The unit project runs first and a failure stops the script before the Workers project.
+- Two Vitest projects, both run by `npm run test`: `tests/unit/**` in a Node environment (`vitest.config.ts`) and `tests/workers/**` on the real Workers runtime (`vitest.workers.config.mts`, `@cloudflare/vitest-plugin`). The unit project runs first and a failure stops the script before the Workers project.
 - Use Vitest with `vi.fn()` and `vi.spyOn()`. `vi.mock()` is banned by the vendored `anti-slop/no-module-mocking` rule: replace dependencies through the real injection seams (`AgentCoordinatorDependencies`, `BaseAgentDependencies`, `AgentCoordinator.create(env, config, dependencies)`) or shared fixtures (`tests/mocks/`, `tests/workers/fixtures.ts`).
 - Test agent logic with stubbed LLM responses (see `tests/unit/PaceFooAgent.test.ts`); test email components (see `tests/unit/HtmlEmailComposer.test.ts`, `tests/unit/QuotedHistory.test.ts`) and validators (see `tests/unit/EmailValidator.test.ts`).
 - `tests/setup.ts` clears the `DocumentRetriever` cache before every unit test, so tests never share R2 cache state.

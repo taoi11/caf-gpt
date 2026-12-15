@@ -31,7 +31,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.10",
-    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/vitest-plugin": "^1.11.3",
     "@oxlint/plugins": "1.78.0",
     "@types/html-to-text": "^9.0.4",
     "@types/node": "^25.9.12",
