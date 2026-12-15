@@ -87,9 +87,8 @@ describe("BaseAgent OpenAI Responses routing", () => {
   it("builds an OpenAI Responses model through the Worker AI Gateway binding", () => {
     const env = createMockEnv();
     const gatewayFetch = createRealGatewayFetch({ binding: env.AI, gateway: "test" });
-    const responsesModel = createRealOpenAI({ apiKey: "unused" }).responses("gpt-5.6-terra");
     const openai = createRealOpenAI({ apiKey: "unused" });
-    const responses = vi.spyOn(openai, "responses").mockReturnValue(responsesModel);
+    const responses = vi.spyOn(openai, "responses");
     mockCreateGatewayFetch.mockReturnValueOnce(gatewayFetch);
     mockCreateOpenAI.mockReturnValueOnce(openai);
 
@@ -99,7 +98,7 @@ describe("BaseAgent OpenAI Responses routing", () => {
       createGoogleGenerativeAI: mockCreateGoogle,
     });
 
-    expect(result).toBe(responsesModel);
+    expect(result).toBe(responses.mock.results[0].value);
     expect(mockCreateGatewayFetch).toHaveBeenCalledWith({
       binding: env.AI,
       gateway: "caf-gpt",
@@ -414,22 +413,21 @@ describe("BaseAgent OpenAI Responses routing", () => {
     await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentValidationError);
   });
 
-  it.each([
-    "TimeoutError",
-    "AbortError",
-    "ResponseAborted",
-  ])("maps a platform %s from the real SDK to AgentTimeoutError", async (name) => {
-    const env = createMockEnv();
-    vi.spyOn(env.ASSETS, "fetch").mockResolvedValueOnce(new Response("Test instructions"));
+  it.each(["TimeoutError", "AbortError", "ResponseAborted"])(
+    "maps a platform %s from the real SDK to AgentTimeoutError",
+    async (name) => {
+      const env = createMockEnv();
+      vi.spyOn(env.ASSETS, "fetch").mockResolvedValueOnce(new Response("Test instructions"));
 
-    const model = new MockLanguageModelV3({
-      doGenerate: vi.fn().mockRejectedValue(new DOMException("Generation stopped", name)),
-    });
+      const model = new MockLanguageModelV3({
+        doGenerate: vi.fn().mockRejectedValue(new DOMException("Generation stopped", name)),
+      });
 
-    const agent = new TestBaseAgent(env, createConfig(env), { createModel: () => model });
+      const agent = new TestBaseAgent(env, createConfig(env), { createModel: () => model });
 
-    await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentTimeoutError);
-  });
+      await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentTimeoutError);
+    }
+  );
 
   it("recognizes an upstream timeout status after SDK retries", async () => {
     const timeout = new APICallError({
@@ -457,23 +455,23 @@ describe("BaseAgent OpenAI Responses routing", () => {
     await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentTimeoutError);
   });
 
-  it.each([
-    "",
-    " \n\t ",
-  ])("rejects and does not cache a 200 prompt with blank body %j", async (body) => {
-    const env = createMockEnv();
+  it.each(["", " \n\t "])(
+    "rejects and does not cache a 200 prompt with blank body %j",
+    async (body) => {
+      const env = createMockEnv();
 
-    const fetch = vi
-      .spyOn(env.ASSETS, "fetch")
-      .mockResolvedValueOnce(new Response(body))
-      .mockResolvedValueOnce(new Response("Real instructions"));
+      const fetch = vi
+        .spyOn(env.ASSETS, "fetch")
+        .mockResolvedValueOnce(new Response(body))
+        .mockResolvedValueOnce(new Response("Real instructions"));
 
-    const prompts = new PromptManager(env.ASSETS);
+      const prompts = new PromptManager(env.ASSETS);
 
-    await expect(prompts.getPrompt("test_prompt")).rejects.toThrow("not found");
-    await expect(prompts.getPrompt("test_prompt")).resolves.toBe("Real instructions");
-    expect(fetch).toHaveBeenCalledTimes(2);
-  });
+      await expect(prompts.getPrompt("test_prompt")).rejects.toThrow("not found");
+      await expect(prompts.getPrompt("test_prompt")).resolves.toBe("Real instructions");
+      expect(fetch).toHaveBeenCalledTimes(2);
+    }
+  );
 
   it("fails without generation when the prompt asset cannot be loaded", async () => {
     const env = createMockEnv();

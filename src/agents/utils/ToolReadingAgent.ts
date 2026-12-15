@@ -10,7 +10,7 @@
  * - ToolReadingAgent: Config-driven agent that runs a bounded read and answer submission loop
  */
 
-import { APICallError, stepCountIs, tool } from "ai";
+import { APICallError, stepCountIs, tool, ToolChoiceViolationError } from "ai";
 import { z } from "zod";
 import type { AppConfig } from "../../config";
 import {
@@ -287,6 +287,9 @@ export class ToolReadingAgent extends BaseAgent {
       maxOutputTokens: modelConfig.maxOutputTokens,
       // AI SDK forced tool calling: every step calls a tool, so the answer can only arrive via submit_answer.
       toolChoice: "required" as const,
+      onStepStart: () => {
+        diagnostics.steps = (diagnostics.steps ?? 0) + 1;
+      },
       // A rejected submit_answer call must not end the loop; only an accepted one does.
       stopWhen: [stepCountIs(maxSteps), stopOnReadToolError, () => acceptedAnswer !== undefined],
       tools: {
@@ -326,9 +329,19 @@ export class ToolReadingAgent extends BaseAgent {
       ...(providerOptions && { providerOptions }),
     };
 
-    const result = await this.dependencies.generateText(generationOptions);
+    let result;
+
+    try {
+      result = await this.dependencies.generateText(generationOptions);
+    } catch (error) {
+      if (!ToolChoiceViolationError.isInstance(error)) throw error;
+
+      // SDK 7 throws before returning steps when a required tool call is missing.
+      result = { steps: [], finishReason: error.finishReason };
+    }
+
     const steps = result.steps ?? [];
-    diagnostics.steps = steps.length;
+    diagnostics.steps ??= steps.length;
     Object.assign(diagnostics, counts);
 
     if (toolFailed) {

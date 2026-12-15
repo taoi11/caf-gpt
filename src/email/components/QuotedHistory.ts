@@ -59,10 +59,7 @@ export interface QuoteHeaders {
 
 /** Fixed, content-free reasons the quote could not be built. */
 export type QuoteFailureReason =
-  | "quote_missing_headers"
-  | "quote_missing_sender"
-  | "quote_missing_date"
-  | "quote_sanitize_failed";
+  "quote_missing_headers" | "quote_missing_sender" | "quote_missing_date" | "quote_sanitize_failed";
 
 /** Built HTML/text quote plus content-free counts for logs. */
 export interface QuotedHistory {
@@ -84,8 +81,7 @@ export interface SanitizedHtml {
 
 /** Built quote, or the fixed failure reason. */
 export type QuotedHistoryResult =
-  | { ok: true; quote: QuotedHistory }
-  | { ok: false; reason: QuoteFailureReason };
+  { ok: true; quote: QuotedHistory } | { ok: false; reason: QuoteFailureReason };
 
 /** Inbound fields the quote is built from. */
 export interface QuoteSource {
