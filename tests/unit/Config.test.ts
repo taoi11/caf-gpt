@@ -55,8 +55,9 @@ describe("createConfig", () => {
     const { models } = createConfig().llm;
 
     expect(models.primeFoo.model).toBe("@cf/zai-org/glm-5.3");
-    expect(models.paceFoo.model).toBe("google/gemini-4-neon");
-    expect(models.paceFoo.temperature).toBe(1);
+    expect(models.paceFoo).toEqual(models.primeFoo);
+    expect(models.paceFoo).not.toBe(models.primeFoo);
+    expect(models.paceFoo.temperature).toBe(0);
     expect(models.leaveFoo.model).toBe("@cf/deepseek-ai/deepseek-v4.1-flash-1017");
     expect(models.doadFoo.model).toBe(models.leaveFoo.model);
     expect(models.qroFoo.model).toBe(models.leaveFoo.model);

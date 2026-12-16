@@ -51,10 +51,9 @@ const MAIN_MODEL: LLMModelConfig = {
 };
 
 // Feedback notes: PaceFoo's notes, which Prime Foo sends verbatim.
-// Native Generate Content through the keyless catalog binding, pinned to Google Vertex.
 const FEEDBACK_NOTES_MODEL: LLMModelConfig = {
-  model: "google/gemini-4-neon",
-  temperature: 1,
+  model: "@cf/zai-org/glm-5.3",
+  temperature: 0,
   maxOutputTokens: 16384,
 };
 

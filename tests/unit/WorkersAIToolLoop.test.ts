@@ -15,9 +15,7 @@ import { createModel, createProviderOptions } from "../../src/agents/utils/BaseA
 import { createConfig } from "../../src/config";
 import { createMockEnv } from "../mocks";
 
-const configuredModels = Object.entries(createConfig().llm.models).filter(([, config]) =>
-  config.model.startsWith("@cf/")
-);
+const configuredModels = Object.entries(createConfig().llm.models);
 
 describe("native Workers AI model routing and tool loop", () => {
   it.each(configuredModels)(
@@ -25,36 +23,40 @@ describe("native Workers AI model routing and tool loop", () => {
     async (agent, config) => {
       const run = vi
         .fn()
-        .mockResolvedValueOnce({
-          choices: [
-            {
-              finish_reason: "tool_calls",
-              message: {
-                role: "assistant",
-                content: "",
-                reasoning_content: "Read the policy first.",
-                tool_calls: [
-                  {
-                    id: "read-policy",
-                    type: "function",
-                    function: {
-                      name: "read_file",
-                      arguments: JSON.stringify({ file: "leave-policy.md" }),
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: "",
+                  reasoning_content: "Read the policy first.",
+                  tool_calls: [
+                    {
+                      id: "read-policy",
+                      type: "function",
+                      function: {
+                        name: "read_file",
+                        arguments: JSON.stringify({ file: "leave-policy.md" }),
+                      },
                     },
-                  },
-                ],
+                  ],
+                },
               },
-            },
-          ],
-        })
-        .mockResolvedValueOnce({
-          choices: [
-            {
-              finish_reason: "stop",
-              message: { role: "assistant", content: "The policy allows it." },
-            },
-          ],
-        });
+            ],
+          })
+        )
+        .mockResolvedValueOnce(
+          Response.json({
+            choices: [
+              {
+                finish_reason: "stop",
+                message: { role: "assistant", content: "The policy allows it." },
+              },
+            ],
+          })
+        );
 
       const env = createMockEnv();
       Object.assign(env.AI, { run });
@@ -101,7 +103,8 @@ describe("native Workers AI model routing and tool loop", () => {
           ],
         });
         expect(inputs.stream).not.toBe(true);
-        expect(options).toMatchObject({ gateway: { id: "caf-gpt" } });
+        expect(options).toMatchObject({ gateway: { id: "caf-gpt" }, returnRawResponse: true });
+        expect(options).not.toHaveProperty("openaiEndpoint");
         expect(options).not.toHaveProperty("reasoning_effort");
       }
 
@@ -109,7 +112,7 @@ describe("native Workers AI model routing and tool loop", () => {
         expect.arrayContaining([
           expect.objectContaining({
             role: "assistant",
-            reasoning: "Read the policy first.",
+            reasoning_content: "Read the policy first.",
             tool_calls: [
               {
                 id: "read-policy",

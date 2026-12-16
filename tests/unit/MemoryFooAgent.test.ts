@@ -170,35 +170,37 @@ describe("MemoryFooAgent", () => {
   });
 
   it("rejects two native Workers AI memory decisions in one real SDK step", async () => {
-    const run = vi.fn().mockResolvedValue({
-      choices: [
-        {
-          finish_reason: "tool_calls",
-          message: {
-            role: "assistant",
-            content: "",
-            tool_calls: [
-              {
-                id: "update",
-                type: "function",
-                function: {
-                  name: "update_memory",
-                  arguments: JSON.stringify({ content: "First decision" }),
+    const run = vi.fn().mockResolvedValue(
+      Response.json({
+        choices: [
+          {
+            finish_reason: "tool_calls",
+            message: {
+              role: "assistant",
+              content: "",
+              tool_calls: [
+                {
+                  id: "update",
+                  type: "function",
+                  function: {
+                    name: "update_memory",
+                    arguments: JSON.stringify({ content: "First decision" }),
+                  },
                 },
-              },
-              {
-                id: "leave",
-                type: "function",
-                function: {
-                  name: "leave_memory_unchanged",
-                  arguments: "{}",
+                {
+                  id: "leave",
+                  type: "function",
+                  function: {
+                    name: "leave_memory_unchanged",
+                    arguments: "{}",
+                  },
                 },
-              },
-            ],
+              ],
+            },
           },
-        },
-      ],
-    });
+        ],
+      })
+    );
 
     Object.assign(mockEnv.AI, { run });
 

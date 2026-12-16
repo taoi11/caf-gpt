@@ -1289,29 +1289,40 @@ describe("UserAgent email processing", () => {
     "persists the scheduled LLM's %s decision and prunes expired versions",
     async (toolName) => {
       const result = await runAsUser("memory@forces.gc.ca", async (instance) => {
-        const run = vi.spyOn(env.AI, "run").mockResolvedValue({
-          choices: [
-            {
-              finish_reason: "tool_calls",
-              message: {
-                role: "assistant",
-                content: "",
-                tool_calls: [
-                  {
-                    id: "memory-decision",
-                    type: "function",
-                    function: {
-                      name: toolName,
-                      arguments: JSON.stringify(
-                        toolName === "update_memory" ? { content: "Updated memory content" } : {}
-                      ),
+        // Select the raw-response overload; Vitest otherwise infers the last (JSON) overload.
+        const binding: {
+          run(
+            model: "@cf/zai-org/glm-5.3",
+            inputs: AiModels["@cf/zai-org/glm-5.3"]["inputs"],
+            options: AiOptions & { returnRawResponse: true }
+          ): Promise<Response>;
+        } = env.AI;
+
+        const run = vi.spyOn(binding, "run").mockResolvedValue(
+          Response.json({
+            choices: [
+              {
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: "",
+                  tool_calls: [
+                    {
+                      id: "memory-decision",
+                      type: "function",
+                      function: {
+                        name: toolName,
+                        arguments: JSON.stringify(
+                          toolName === "update_memory" ? { content: "Updated memory content" } : {}
+                        ),
+                      },
                     },
-                  },
-                ],
+                  ],
+                },
               },
-            },
-          ],
-        });
+            ],
+          })
+        );
 
         const now = Date.now();
         const expired = now - MEMORY_VERSION_RETENTION_MS;
@@ -1343,7 +1354,10 @@ describe("UserAgent email processing", () => {
           }),
         ]),
       });
-      expect(result.requests[0][2]).toMatchObject({ gateway: { id: "caf-gpt" } });
+      expect(result.requests[0][2]).toMatchObject({
+        gateway: { id: "caf-gpt" },
+        returnRawResponse: true,
+      });
       const request = JSON.stringify(result.requests[0][1]);
 
       expect(request).toContain("Old memory");

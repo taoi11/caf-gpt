@@ -63,6 +63,7 @@ describe("toLoggableErrorName", () => {
   it.each([
     "TypeError",
     "EmailParsingError",
+    "CloudflareAIError",
     "AI_APICallError",
     "InferenceUpstreamError",
     "AiInternalError",
