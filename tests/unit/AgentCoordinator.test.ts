@@ -187,27 +187,29 @@ describe("Prime Foo tool error mapping", () => {
 
     const run = vi
       .fn()
-      .mockResolvedValueOnce({
-        choices: [
-          {
-            finish_reason: "tool_calls",
-            message: {
-              role: "assistant",
-              content: "",
-              tool_calls: [
-                {
-                  id: "research-1",
-                  type: "function",
-                  function: {
-                    name: "batch_research",
-                    arguments: JSON.stringify({ doad_queries: ["Which policy?"] }),
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [
+                  {
+                    id: "research-1",
+                    type: "function",
+                    function: {
+                      name: "batch_research",
+                      arguments: JSON.stringify({ doad_queries: ["Which policy?"] }),
+                    },
                   },
-                },
-              ],
+                ],
+              },
             },
-          },
-        ],
-      })
+          ],
+        })
+      )
       .mockRejectedValue(bindingError);
 
     Object.assign(env.AI, { run });
@@ -430,18 +432,18 @@ describe("Prime Foo fail-loudly on tool errors", () => {
     });
   });
 
-  it.each([
-    "length",
-    "content-filter",
-  ] as const)("rejects an incomplete result when the SDK reports %s", async (reason) => {
-    const text = reason === "length" ? "With one important exception:" : "";
-    const model = scriptedModel(answerStep(text, reason));
-    const coordinator = await makeCoordinator(model);
+  it.each(["length", "content-filter"] as const)(
+    "rejects an incomplete result when the SDK reports %s",
+    async (reason) => {
+      const text = reason === "length" ? "With one important exception:" : "";
+      const model = scriptedModel(answerStep(text, reason));
+      const coordinator = await makeCoordinator(model);
 
-    await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toThrow(
-      AgentValidationError
-    );
-  });
+      await expect(coordinator.processWithPrimeFoo("safe context")).rejects.toThrow(
+        AgentValidationError
+      );
+    }
+  );
 
   it("still continues to the answer step after a successful tool call", async () => {
     let modelCalls = 0;

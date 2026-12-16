@@ -98,6 +98,30 @@ Cpl Jones showed initiative by completing additional training.`
     expect(mockGenerateText).toHaveBeenCalled();
   });
 
+  it("requests a GLM feedback note through the Workers AI binding without tools", async () => {
+    const env = Object.assign(createMockEnv(), { R2_BUCKET: mockBucket });
+
+    const run = vi.fn().mockResolvedValue(
+      Response.json({
+        choices: [
+          { finish_reason: "stop", message: { role: "assistant", content: "Feedback note" } },
+        ],
+      })
+    );
+
+    Object.assign(env.AI, { run });
+    const pace = new PaceFooAgent(env, createConfig(env));
+
+    await expect(pace.generateNote("cpl", "Led a training session")).resolves.toBe("Feedback note");
+    expect(run).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledWith(
+      "@cf/zai-org/glm-5.3",
+      expect.objectContaining({ temperature: 0, reasoning_effort: "high", max_tokens: 16384 }),
+      expect.objectContaining({ gateway: { id: "caf-gpt" }, returnRawResponse: true })
+    );
+    expect(run.mock.calls[0][1]).not.toHaveProperty("tools");
+  });
+
   it("rejects unknown ranks before generation", async () => {
     await expect(agent.generateNote("unknown_rank", "Some context")).rejects.toThrow(
       "Unknown rank"

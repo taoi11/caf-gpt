@@ -160,13 +160,12 @@ describe("EmailValidator", () => {
   });
 
   describe("isValidMessageId", () => {
-    it.each([
-      "<simple@forces.gc.ca>",
-      "<first.last+tag@mail.example>",
-      "<opaque_123@localhost>",
-    ])("accepts practical ASCII Message-ID %s", (value) => {
-      expect(isValidMessageId(value)).toBe(true);
-    });
+    it.each(["<simple@forces.gc.ca>", "<first.last+tag@mail.example>", "<opaque_123@localhost>"])(
+      "accepts practical ASCII Message-ID %s",
+      (value) => {
+        expect(isValidMessageId(value)).toBe(true);
+      }
+    );
 
     it.each([
       "id@forces.gc.ca",

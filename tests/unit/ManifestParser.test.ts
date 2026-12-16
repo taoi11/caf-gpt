@@ -134,15 +134,15 @@ describe("parseManifestRows", () => {
 });
 
 describe("parseManifestIndex", () => {
-  it.each([
-    "new.md",
-    "not-markdown.txt",
-  ])("fails validation rather than choosing a file for a duplicate ID (%s)", (file) => {
-    const markdown = `| 101 | Historical edition | old.md |\n| 101 | Current edition | ${file} |`;
+  it.each(["new.md", "not-markdown.txt"])(
+    "fails validation rather than choosing a file for a duplicate ID (%s)",
+    (file) => {
+      const markdown = `| 101 | Historical edition | old.md |\n| 101 | Current edition | ${file} |`;
 
-    expect(() => parseManifestIndex(markdown)).toThrow(StorageValidationError);
-    expect(() => parseManifestTable(markdown)).toThrow(StorageValidationError);
-  });
+      expect(() => parseManifestIndex(markdown)).toThrow(StorageValidationError);
+      expect(() => parseManifestTable(markdown)).toThrow(StorageValidationError);
+    }
+  );
 
   it("keeps escaped pipes inside Markdown title cells", () => {
     const markdown = `| Id | Title | File |

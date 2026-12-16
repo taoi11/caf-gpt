@@ -5,7 +5,7 @@
  * - createLoggingEmail: Builds the logging fixture with a Worker-assigned ref.
  */
 
-/// <reference types="@cloudflare/vitest-pool-workers/types" />
+/// <reference types="@cloudflare/vitest-plugin/types" />
 
 import { createExecutionContext, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
@@ -195,52 +195,66 @@ describe("inbound email logging contract", () => {
   it.each([
     ["Wednesday, October 28, 2026 2:30 PM", "quoted_sent_no_record"],
     ["sometime on Wednesday", "quoted_sent_unparseable"],
-  ])("logs a fixed Sent zone reason for %j at error level and still replies", async (sentValue, reason) => {
-    const body = [
-      "Thanks",
-      "",
-      "From: CAF-GPT <agent@caf-gpt.com>",
-      `Sent: ${sentValue}`,
-      `To: Luffy <${SENDER}>`,
-      `Subject: Re: ${SUBJECT}`,
-    ].join("\n");
+  ])(
+    "logs a fixed Sent zone reason for %j at error level and still replies",
+    async (sentValue, reason) => {
+      const body = [
+        "Thanks",
+        "",
+        "From: CAF-GPT <agent@caf-gpt.com>",
+        `Sent: ${sentValue}`,
+        `To: Luffy <${SENDER}>`,
+        `Subject: Re: ${SUBJECT}`,
+      ].join("\n");
 
-    const { lines, sent } = await runAsUser(SENDER, async (instance) => {
-      const logs = captureLogs();
-      const send = mockSuccessfulReply(instance, "<p>Reply</p>", "<structured-reply@caf-gpt.com>");
+      const { lines, sent } = await runAsUser(SENDER, async (instance) => {
+        const logs = captureLogs();
 
-      await instance.onEmail(
-        createLoggingEmail({ body, headers: { "in-reply-to": "<unknown-reply@caf-gpt.com>" } })
-      );
+        const send = mockSuccessfulReply(
+          instance,
+          "<p>Reply</p>",
+          "<structured-reply@caf-gpt.com>"
+        );
 
-      return { lines: logs, sent: send.mock.calls.map(([message]) => message) };
-    });
+        await instance.onEmail(
+          createLoggingEmail({ body, headers: { "in-reply-to": "<unknown-reply@caf-gpt.com>" } })
+        );
 
-    expect(lines.find((line) => line.message === "Quoted Sent time zone not learned")).toEqual({
-      level: "error",
-      message: "Quoted Sent time zone not learned",
-      emailRef: WORKER_EMAIL_REF,
-      senderDomain: "forces.gc.ca",
-      quoteSentZoneSource: "default",
-      quoteSentLineFound: true,
-      quoteSentReason: reason,
-    });
-    expect(lines.find((line) => line.message === "Inbound email reply accepted")).toMatchObject({
-      quoteSentZoneSource: "default",
-      quoteSentLineFound: true,
-      quoteSentReason: reason,
-      sentTimeRecorded: true,
-    });
-    expect(lines.at(-1)).toMatchObject({ outcome: "replied", reason: "reply_sent" });
-    expect(sent).toHaveLength(1);
-    expect(sent[0].text).toContain("Sent: October 28, 2026 11:29 AM");
-    expectNoSensitiveContent(lines);
-    const serialized = JSON.stringify(lines).toLowerCase();
+        return { lines: logs, sent: send.mock.calls.map(([message]) => message) };
+      });
 
-    for (const forbidden of ["2:30", "october", "sometime", "unknown-reply", "structured-reply"]) {
-      expect(serialized).not.toContain(forbidden);
+      expect(lines.find((line) => line.message === "Quoted Sent time zone not learned")).toEqual({
+        level: "error",
+        message: "Quoted Sent time zone not learned",
+        emailRef: WORKER_EMAIL_REF,
+        senderDomain: "forces.gc.ca",
+        quoteSentZoneSource: "default",
+        quoteSentLineFound: true,
+        quoteSentReason: reason,
+      });
+      expect(lines.find((line) => line.message === "Inbound email reply accepted")).toMatchObject({
+        quoteSentZoneSource: "default",
+        quoteSentLineFound: true,
+        quoteSentReason: reason,
+        sentTimeRecorded: true,
+      });
+      expect(lines.at(-1)).toMatchObject({ outcome: "replied", reason: "reply_sent" });
+      expect(sent).toHaveLength(1);
+      expect(sent[0].text).toContain("Sent: October 28, 2026 11:29 AM");
+      expectNoSensitiveContent(lines);
+      const serialized = JSON.stringify(lines).toLowerCase();
+
+      for (const forbidden of [
+        "2:30",
+        "october",
+        "sometime",
+        "unknown-reply",
+        "structured-reply",
+      ]) {
+        expect(serialized).not.toContain(forbidden);
+      }
     }
-  });
+  );
 
   it("logs only the learned source and offset when the user's quote matches our reply", async () => {
     const body = [

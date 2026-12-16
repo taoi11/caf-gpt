@@ -42,7 +42,7 @@ src/
 
 - **postal-mime**: MIME parser for Cloudflare Email Worker inbound messages
 - **agents**: Cloudflare Agents SDK for Durable Object-backed email routing, sending, state, and scheduling
-- **ai** + **@ai-sdk/openai** + **workers-ai-provider**: Vercel AI SDK OpenAI Responses provider routed through the Cloudflare AI binding/Gateway
+- **ai** + **agents/models/ai-sdk**: Vercel AI SDK with Cloudflare’s `createAI` provider for Workers AI and optional native Google Gemini and OpenAI Responses models
 - **zod**: Schema validation for structured agent responses
 
 ## Cloudflare Bindings
@@ -54,7 +54,7 @@ src/
 
 ## Cloudflare AI Binding
 
-- **AI**: Worker AI binding used by `workers-ai-provider/gateway` to route native OpenAI Responses requests through the `caf-gpt` AI Gateway
+- **AI**: `createAI` routes all model calls through the `caf-gpt` AI Gateway. GLM-5.3 handles replies, feedback notes and memory. DeepSeek V4.1 Flash handles policy research.
 
 ## Environment Variables (Secrets)
 

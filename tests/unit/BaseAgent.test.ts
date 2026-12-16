@@ -1,39 +1,33 @@
 /**
  * tests/unit/BaseAgent.test.ts
  *
- * Unit tests for BaseAgent OpenAI Responses and Google Gemini provider routing
+ * Unit tests for BaseAgent model routing through the Cloudflare AI binding and its generation wrapper
  *
- * Tests:
- * - GPT-5.6 reasoning and zero-data-retention provider options
- * - Google Gemini routing and thinking options
- * - Cloudflare AI binding/Gateway transport construction
- * - Text generation call options and safe logging
+ * Top-level declarations:
+ * - TestBaseAgent: Exposes the text generation wrapper for tests
+ * - workersAiAnswer, geminiAnswer, responsesAnswer: Build native provider responses
+ * - stubAiBinding: Captures binding calls without sending requests
+ * - generate: Calls the real SDK with the configured model and provider options
+ * - nativeRequest: Reads the gateway URL, method, credential header names and body
  */
 
-import { createGoogleGenerativeAI as createRealGoogle } from "@ai-sdk/google";
-import { createOpenAI as createRealOpenAI } from "@ai-sdk/openai";
 import { APICallError, generateText, RetryError } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createGatewayFetch as createRealGatewayFetch } from "workers-ai-provider/gateway";
+import { beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { createMockEnv } from "../mocks";
 
-import {
-  BaseAgent,
-  createModel,
-  createProviderOptions,
-  createNeonCatalogFetch,
-} from "../../src/agents/utils/BaseAgent";
+import { BaseAgent, createModel, createProviderOptions } from "../../src/agents/utils/BaseAgent";
 import { PromptManager } from "../../src/agents/utils/PromptManager";
 import { createConfig } from "../../src/config";
-import { AgentTimeoutError, AgentValidationError } from "../../src/errors";
+import { AgentAPIError, AgentTimeoutError, AgentValidationError } from "../../src/errors";
 import { Logger } from "../../src/Logger";
 
-const mockCreateGatewayFetch = vi.fn<typeof createRealGatewayFetch>();
-const mockCreateOpenAI = vi.fn<typeof createRealOpenAI>();
-const mockCreateGoogle = vi.fn<typeof createRealGoogle>();
+const NATIVE_GATEWAY_URL = "https://workers-binding.ai/ai-gateway/gateways/caf-gpt";
+const GLM_MODEL = "@cf/zai-org/glm-5.3";
+const GOOGLE_MODEL = "google/gemini-3-flash-preview";
+const OPENAI_MODEL = "openai/gpt-5.6-terra";
 const mockGenerateText = vi.fn();
-const testModel = createRealOpenAI({ apiKey: "unused" }).responses("test");
+const testModel = new MockLanguageModelV3();
 
 /** Exposes BaseAgent generation wrappers for observable logging assertions. */
 class TestBaseAgent extends BaseAgent {
@@ -49,14 +43,81 @@ class TestBaseAgent extends BaseAgent {
   }
 }
 
-describe("BaseAgent OpenAI Responses routing", () => {
-  beforeEach(() => {
-    mockCreateGatewayFetch.mockReset().mockReturnValue(vi.fn());
-    mockCreateOpenAI.mockReset();
-    mockCreateGoogle.mockReset();
-    mockGenerateText.mockReset();
+/** Builds a Workers AI chat-completions answer as the binding's raw response. */
+function workersAiAnswer(): Response {
+  return Response.json({
+    choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
   });
+}
 
+/** Builds a native Gemini Generate Content answer. */
+function geminiAnswer(): Response {
+  return Response.json({
+    candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+    usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+  });
+}
+
+/** Builds a native OpenAI Responses answer. */
+function responsesAnswer(): Response {
+  return Response.json({
+    id: "resp_1",
+    object: "response",
+    created_at: 1,
+    model: "gpt-5.6-terra",
+    status: "completed",
+    output: [
+      {
+        type: "message",
+        id: "msg_1",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: "ok", annotations: [] }],
+      },
+    ],
+    incomplete_details: null,
+    usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+  });
+}
+
+/** Replaces the mock AI binding's run path and provider-native fetch with one answer builder. */
+function stubAiBinding(env: Env, answer: () => Response) {
+  const run = vi.fn().mockImplementation(async () => answer());
+  const nativeFetch = vi.fn<typeof fetch>(async () => answer());
+
+  Object.assign(env.AI, { run, fetch: nativeFetch });
+
+  return { run, nativeFetch };
+}
+
+/** Generates once through the real model factory and provider options, as the agents do. */
+async function generate(env: Env, model: string, abortSignal?: AbortSignal) {
+  return await generateText({
+    model: createModel(env, model),
+    providerOptions: createProviderOptions(model),
+    system: "Synthetic system.",
+    prompt: "Synthetic prompt.",
+    maxOutputTokens: 16384,
+    maxRetries: 0,
+    abortSignal,
+  });
+}
+
+/** Reads the first provider-native request: URL, method, credential header names and JSON body. */
+function nativeRequest(nativeFetch: Mock<typeof fetch>) {
+  const [url, init] = nativeFetch.mock.calls[0] ?? [];
+  const headerNames = [...new Headers(init?.headers).keys()];
+
+  return {
+    url: String(url),
+    method: init?.method,
+    credentialHeaders: headerNames.filter((name) => /authorization|api-key/i.test(name)),
+    body: JSON.parse(String(init?.body)),
+  };
+}
+
+describe("BaseAgent provider options", () => {
   it("sets high reasoning and disables response storage for GPT-5.6 Terra and Luna", () => {
     const expected = {
       openai: {
@@ -83,141 +144,82 @@ describe("BaseAgent OpenAI Responses routing", () => {
     expect(createProviderOptions("gpt-5.4")).toBeUndefined();
     expect(createProviderOptions("@cf/moonshotai/kimi-k2.7-code")).toBeUndefined();
   });
+});
 
-  it("builds an OpenAI Responses model through the Worker AI Gateway binding", () => {
+describe("createModel through the Cloudflare AI binding", () => {
+  it.each([GLM_MODEL, "@cf/deepseek-ai/deepseek-v4.1-flash-1017"])(
+    "runs %s on the Workers AI run path through caf-gpt with high reasoning",
+    async (model) => {
+      const env = createMockEnv();
+      const { run, nativeFetch } = stubAiBinding(env, workersAiAnswer);
+      const result = await generate(env, model);
+
+      expect(result.text).toBe("ok");
+      expect(nativeFetch).not.toHaveBeenCalled();
+      expect(run).toHaveBeenCalledExactlyOnceWith(
+        model,
+        expect.objectContaining({
+          messages: [
+            { role: "system", content: "Synthetic system." },
+            { role: "user", content: "Synthetic prompt." },
+          ],
+          max_tokens: 16384,
+          reasoning_effort: "high",
+        }),
+        expect.objectContaining({
+          gateway: expect.objectContaining({ id: "caf-gpt" }),
+          returnRawResponse: true,
+        })
+      );
+    }
+  );
+
+  it("leaves reasoning effort off Workers AI models outside the reasoning allowlist", async () => {
     const env = createMockEnv();
-    const gatewayFetch = createRealGatewayFetch({ binding: env.AI, gateway: "test" });
-    const responsesModel = createRealOpenAI({ apiKey: "unused" }).responses("gpt-5.6-terra");
-    const openai = createRealOpenAI({ apiKey: "unused" });
-    const responses = vi.spyOn(openai, "responses").mockReturnValue(responsesModel);
-    mockCreateGatewayFetch.mockReturnValueOnce(gatewayFetch);
-    mockCreateOpenAI.mockReturnValueOnce(openai);
+    const { run } = stubAiBinding(env, workersAiAnswer);
 
-    const result = createModel(env, "openai/gpt-5.6-terra", {
-      createGatewayFetch: mockCreateGatewayFetch,
-      createOpenAI: mockCreateOpenAI,
-      createGoogleGenerativeAI: mockCreateGoogle,
-    });
-
-    expect(result).toBe(responsesModel);
-    expect(mockCreateGatewayFetch).toHaveBeenCalledWith({
-      binding: env.AI,
-      gateway: "caf-gpt",
-    });
-    expect(mockCreateOpenAI).toHaveBeenCalledWith({
-      apiKey: "unused",
-      fetch: gatewayFetch,
-    });
-    expect(responses).toHaveBeenCalledWith("gpt-5.6-terra");
+    await generate(env, "@cf/moonshotai/kimi-k2.7-code");
+    expect(run.mock.lastCall?.[1]).not.toHaveProperty("reasoning_effort");
   });
 
-  it("sets high thinking for Google models", () => {
-    expect(createProviderOptions("google/gemini-4-neon")).toEqual({
-      google: { thinkingConfig: { thinkingLevel: "high" } },
-    });
-  });
-
-  it("builds a native Gemini model through the Worker AI Gateway binding without a key", () => {
+  it("sends Google models to native Generate Content through caf-gpt with high thinking and no key", async () => {
     const env = createMockEnv();
-    mockCreateGoogle.mockImplementationOnce(createRealGoogle);
-
-    const result = createModel(env, "google/gemini-4-neon", {
-      createGatewayFetch: mockCreateGatewayFetch,
-      createOpenAI: mockCreateOpenAI,
-      createGoogleGenerativeAI: mockCreateGoogle,
-    });
-
-    expect(result).toMatchObject({ modelId: "gemini-4-neon", provider: "google.generative-ai" });
-    expect(mockCreateGatewayFetch).not.toHaveBeenCalled();
-    expect(mockCreateGoogle).toHaveBeenCalledWith({
-      apiKey: "unused",
-      fetch: expect.any(Function),
-    });
-    expect(mockCreateOpenAI).not.toHaveBeenCalled();
-  });
-
-  it("sends Neon native JSON through the catalog binding with Vertex and no credentials", async () => {
-    const env = createMockEnv();
-
-    const run = vi.fn(
-      async () =>
-        new Response(
-          JSON.stringify({
-            candidates: [
-              { content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" },
-            ],
-            usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
-          }),
-          { headers: { "content-type": "application/json" } }
-        )
-    );
-
-    const gateway = vi.fn();
-
-    Object.assign(env.AI, { run, gateway });
-
-    const result = await generateText({
-      model: createModel(env, "google/gemini-4-neon"),
-      providerOptions: createProviderOptions("google/gemini-4-neon"),
-      system: "Synthetic diagnostic.",
-      prompt: "Say ok.",
-      temperature: 1,
-      maxOutputTokens: 16384,
-      maxRetries: 0,
-    });
+    const { run, nativeFetch } = stubAiBinding(env, geminiAnswer);
+    const result = await generate(env, GOOGLE_MODEL);
 
     expect(result.text).toBe("ok");
-    expect(gateway).not.toHaveBeenCalled();
-    expect(run).toHaveBeenCalledExactlyOnceWith(
-      "google/gemini-4-neon",
-      {
-        generationConfig: {
-          maxOutputTokens: 16384,
-          temperature: 1,
-          thinkingConfig: { thinkingLevel: "high" },
-        },
-        contents: [{ role: "user", parts: [{ text: "Say ok." }] }],
-        systemInstruction: { parts: [{ text: "Synthetic diagnostic." }] },
+    expect(run).not.toHaveBeenCalled();
+    expect(nativeRequest(nativeFetch)).toEqual({
+      url: `${NATIVE_GATEWAY_URL}/google-ai-studio/v1beta/models/gemini-3-flash-preview:generateContent`,
+      method: "POST",
+      credentialHeaders: [],
+      body: {
+        generationConfig: { maxOutputTokens: 16384, thinkingConfig: { thinkingLevel: "high" } },
+        contents: [{ role: "user", parts: [{ text: "Synthetic prompt." }] }],
+        systemInstruction: { parts: [{ text: "Synthetic system." }] },
       },
-      {
-        gateway: { id: "caf-gpt" },
-        extraHeaders: { "cf-aig-allowed-providers": "google-vertex-ai" },
-        returnRawResponse: true,
-        signal: undefined,
-      }
-    );
+    });
   });
 
-  it("preserves the native raw response, abort signal, and binding failures", async () => {
+  it("sends OpenAI overrides to native Responses through caf-gpt with high reasoning, no storage and no key", async () => {
     const env = createMockEnv();
+    const { run, nativeFetch } = stubAiBinding(env, responsesAnswer);
+    const result = await generate(env, OPENAI_MODEL);
 
-    const response = Response.json(
-      { error: { code: 403, message: "Private provider text" } },
-      { status: 403 }
-    );
-
-    const run = vi.fn().mockResolvedValue(response);
-    Object.assign(env.AI, { run });
-    const fetch = createNeonCatalogFetch(env);
-    const signal = new AbortController().signal;
-    const init = { method: "POST", body: JSON.stringify({ contents: [] }), signal };
-
-    const url =
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent";
-
-    await expect(fetch(url, init)).resolves.toBe(response);
-    expect(run.mock.lastCall?.[2].signal).toBe(signal);
-    const failure = new DOMException("Stopped", "AbortError");
-    run.mockRejectedValueOnce(failure);
-    await expect(fetch(url, init)).rejects.toBe(failure);
-    run.mockResolvedValueOnce({ candidates: [] });
-    await expect(fetch(url, init)).rejects.toThrow(AgentValidationError);
+    expect(result.text).toBe("ok");
+    expect(run).not.toHaveBeenCalled();
+    expect(nativeRequest(nativeFetch)).toMatchObject({
+      url: `${NATIVE_GATEWAY_URL}/openai/v1/responses`,
+      method: "POST",
+      credentialHeaders: [],
+      body: { model: "gpt-5.6-terra", store: false, reasoning: { effort: "high" } },
+    });
   });
 
-  it("lets the Google SDK classify a catalog HTTP error without hiding its status", async () => {
+  it("returns a vendor HTTP error to the SDK with its status for classification", async () => {
     const env = createMockEnv();
 
-    const run = vi.fn().mockResolvedValue(
+    const { nativeFetch } = stubAiBinding(env, () =>
       Response.json(
         {
           error: { code: 403, message: "Provider rejected request", status: "PERMISSION_DENIED" },
@@ -226,63 +228,48 @@ describe("BaseAgent OpenAI Responses routing", () => {
       )
     );
 
-    Object.assign(env.AI, { run });
-    await expect(
-      generateText({
-        model: createModel(env, "google/gemini-4-neon"),
-        prompt: "Synthetic probe",
-        maxRetries: 0,
-      })
-    ).rejects.toMatchObject({ name: "AI_APICallError", statusCode: 403 });
-    expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ["https://example.com/v1beta/models/gemini-4-neon:generateContent", "POST", "{}"],
-    [
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse",
-      "POST",
-      "{}",
-    ],
-    [
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent?key=unused",
-      "POST",
-      "{}",
-    ],
-    [
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent",
-      "GET",
-      "{}",
-    ],
-    [
-      "https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:generateContent",
-      "POST",
-      "[]",
-    ],
-  ])("rejects an unsupported Neon request before dispatch: %s %s", async (url, method, body) => {
-    const env = createMockEnv();
-    const run = vi.fn();
-    Object.assign(env.AI, { run });
-    await expect(createNeonCatalogFetch(env)(url, { method, body })).rejects.toThrow();
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it("leaves other Google models on their existing native passthrough", () => {
-    const env = createMockEnv();
-    mockCreateGoogle.mockImplementationOnce(createRealGoogle);
-    createModel(env, "google/gemini-2.5-flash", {
-      createGatewayFetch: mockCreateGatewayFetch,
-      createOpenAI: mockCreateOpenAI,
-      createGoogleGenerativeAI: mockCreateGoogle,
+    await expect(generate(env, GOOGLE_MODEL)).rejects.toMatchObject({
+      name: "AI_APICallError",
+      statusCode: 403,
     });
-    expect(mockCreateGatewayFetch).toHaveBeenCalledWith({ binding: env.AI, gateway: "caf-gpt" });
-    expect(mockCreateGoogle).toHaveBeenCalledWith({
-      apiKey: "unused",
-      fetch: mockCreateGatewayFetch.mock.results[0].value,
-    });
+    expect(nativeFetch).toHaveBeenCalledOnce();
   });
 
-  it("logs only numeric API status and binding error codes without provider content", async () => {
+  it("forwards the caller's abort signal and rethrows a binding abort unchanged", async () => {
+    const env = createMockEnv();
+    const { run } = stubAiBinding(env, workersAiAnswer);
+    const controller = new AbortController();
+
+    await generate(env, GLM_MODEL, controller.signal);
+    expect(run.mock.lastCall?.[2].signal).toBe(controller.signal);
+    const failure = new DOMException("Stopped", "AbortError");
+    run.mockRejectedValueOnce(failure);
+    await expect(generate(env, GLM_MODEL)).rejects.toBe(failure);
+  });
+});
+
+describe("BaseAgent text generation", () => {
+  beforeEach(() => {
+    mockGenerateText.mockReset();
+  });
+
+  it("generates GLM text through the real factory and SDK with high reasoning", async () => {
+    const env = createMockEnv();
+    const { run } = stubAiBinding(env, workersAiAnswer);
+    vi.spyOn(PromptManager.prototype, "renderPrompt").mockResolvedValue({
+      system: "system",
+      user: "question",
+    });
+
+    await expect(new TestBaseAgent(env, createConfig(env)).callText(GLM_MODEL)).resolves.toBe("ok");
+    expect(run).toHaveBeenCalledExactlyOnceWith(
+      GLM_MODEL,
+      expect.objectContaining({ temperature: 0, max_tokens: 10, reasoning_effort: "high" }),
+      expect.objectContaining({ gateway: expect.objectContaining({ id: "caf-gpt" }) })
+    );
+  });
+
+  it("logs only numeric API status and binding error codes from real gateway failures", async () => {
     const env = createMockEnv();
     vi.spyOn(PromptManager.prototype, "renderPrompt").mockResolvedValue({
       system: "system",
@@ -290,34 +277,27 @@ describe("BaseAgent OpenAI Responses routing", () => {
     });
     const error = vi.spyOn(Logger.getInstance(), "error");
 
-    const failure = new APICallError({
-      message: "Private provider text",
-      url: "https://private.invalid",
-      requestBodyValues: { prompt: "Private prompt" },
-      statusCode: 403,
-      responseBody: "Private response",
-    });
+    const { run, nativeFetch } = stubAiBinding(env, () =>
+      Response.json({ error: { code: 403, message: "Private provider text" } }, { status: 403 })
+    );
 
-    mockGenerateText.mockRejectedValueOnce(failure);
+    run.mockRejectedValue(
+      Object.assign(new Error("7003: Private provider text"), { name: "InferenceUpstreamError" })
+    );
+    const agent = new TestBaseAgent(env, createConfig(env));
 
-    const agent = new TestBaseAgent(env, createConfig(env), {
-      createModel: () => testModel,
-      generateText: mockGenerateText,
-    });
-
-    await expect(agent.callText("google/gemini-4-neon")).rejects.toThrow();
-    expect(error).toHaveBeenCalledWith(
+    await expect(agent.callText(GOOGLE_MODEL)).rejects.toThrow(AgentAPIError);
+    expect(error).toHaveBeenLastCalledWith(
       "AI SDK call failed",
       expect.objectContaining({ apiStatus: 403 })
     );
-    mockGenerateText.mockRejectedValueOnce(
-      Object.assign(new Error("7003: Private provider text"), { name: "InferenceUpstreamError" })
-    );
-    await expect(agent.callText("google/gemini-4-neon")).rejects.toThrow();
-    expect(error).toHaveBeenCalledWith(
+    await expect(agent.callText(GLM_MODEL)).rejects.toThrow(AgentAPIError);
+    expect(error).toHaveBeenLastCalledWith(
       "AI SDK call failed",
       expect.objectContaining({ aiUpstreamCode: 7003 })
     );
+    expect(nativeFetch).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledOnce();
     expect(JSON.stringify(error.mock.calls)).not.toContain("Private");
   });
 
@@ -414,22 +394,21 @@ describe("BaseAgent OpenAI Responses routing", () => {
     await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentValidationError);
   });
 
-  it.each([
-    "TimeoutError",
-    "AbortError",
-    "ResponseAborted",
-  ])("maps a platform %s from the real SDK to AgentTimeoutError", async (name) => {
-    const env = createMockEnv();
-    vi.spyOn(env.ASSETS, "fetch").mockResolvedValueOnce(new Response("Test instructions"));
+  it.each(["TimeoutError", "AbortError", "ResponseAborted"])(
+    "maps a platform %s from the real SDK to AgentTimeoutError",
+    async (name) => {
+      const env = createMockEnv();
+      vi.spyOn(env.ASSETS, "fetch").mockResolvedValueOnce(new Response("Test instructions"));
 
-    const model = new MockLanguageModelV3({
-      doGenerate: vi.fn().mockRejectedValue(new DOMException("Generation stopped", name)),
-    });
+      const model = new MockLanguageModelV3({
+        doGenerate: vi.fn().mockRejectedValue(new DOMException("Generation stopped", name)),
+      });
 
-    const agent = new TestBaseAgent(env, createConfig(env), { createModel: () => model });
+      const agent = new TestBaseAgent(env, createConfig(env), { createModel: () => model });
 
-    await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentTimeoutError);
-  });
+      await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentTimeoutError);
+    }
+  );
 
   it("recognizes an upstream timeout status after SDK retries", async () => {
     const timeout = new APICallError({
@@ -457,23 +436,23 @@ describe("BaseAgent OpenAI Responses routing", () => {
     await expect(agent.callText("gpt-5.4")).rejects.toThrow(AgentTimeoutError);
   });
 
-  it.each([
-    "",
-    " \n\t ",
-  ])("rejects and does not cache a 200 prompt with blank body %j", async (body) => {
-    const env = createMockEnv();
+  it.each(["", " \n\t "])(
+    "rejects and does not cache a 200 prompt with blank body %j",
+    async (body) => {
+      const env = createMockEnv();
 
-    const fetch = vi
-      .spyOn(env.ASSETS, "fetch")
-      .mockResolvedValueOnce(new Response(body))
-      .mockResolvedValueOnce(new Response("Real instructions"));
+      const fetch = vi
+        .spyOn(env.ASSETS, "fetch")
+        .mockResolvedValueOnce(new Response(body))
+        .mockResolvedValueOnce(new Response("Real instructions"));
 
-    const prompts = new PromptManager(env.ASSETS);
+      const prompts = new PromptManager(env.ASSETS);
 
-    await expect(prompts.getPrompt("test_prompt")).rejects.toThrow("not found");
-    await expect(prompts.getPrompt("test_prompt")).resolves.toBe("Real instructions");
-    expect(fetch).toHaveBeenCalledTimes(2);
-  });
+      await expect(prompts.getPrompt("test_prompt")).rejects.toThrow("not found");
+      await expect(prompts.getPrompt("test_prompt")).resolves.toBe("Real instructions");
+      expect(fetch).toHaveBeenCalledTimes(2);
+    }
+  );
 
   it("fails without generation when the prompt asset cannot be loaded", async () => {
     const env = createMockEnv();

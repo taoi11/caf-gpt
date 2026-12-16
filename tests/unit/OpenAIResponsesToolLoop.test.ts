@@ -117,7 +117,6 @@ describe("OpenAI Responses no-store tool loop", () => {
     const continuationInput = requestBodies[1]?.input ?? [];
     expect(continuationInput).toContainEqual({
       type: "function_call",
-      id: "function-call-item",
       call_id: "read-file-call",
       name: "read_file",
       arguments: JSON.stringify({ file: "leave-policy.md" }),

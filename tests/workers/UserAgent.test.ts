@@ -4,7 +4,7 @@
  * - deliverReply: Runs a single successful delivery fixture and returns its sent message.
  */
 
-/// <reference types="@cloudflare/vitest-pool-workers/types" />
+/// <reference types="@cloudflare/vitest-plugin/types" />
 
 import { createExecutionContext, reset } from "cloudflare:test";
 import { env } from "cloudflare:workers";
@@ -938,55 +938,55 @@ describe("UserAgent email processing", () => {
     expect(result.replies).toHaveLength(0);
   });
 
-  it.each([
-    "model",
-    "storage",
-  ])("routes real coordinator %s failures to one plain sender-only error reply", async (_label) => {
-    const result = await runAsUser(`${_label}@forces.gc.ca`, async (instance) => {
-      const email = createAgentEmail(`${_label}@forces.gc.ca`, {
-        to: ["agent@caf-gpt.com", "ally@forces.gc.ca"],
-        cc: ["second@forces.gc.ca"],
-        body: "Sensitive inbound body",
-        messageId: `<${_label}@forces.gc.ca>`,
+  it.each(["model", "storage"])(
+    "routes real coordinator %s failures to one plain sender-only error reply",
+    async (_label) => {
+      const result = await runAsUser(`${_label}@forces.gc.ca`, async (instance) => {
+        const email = createAgentEmail(`${_label}@forces.gc.ca`, {
+          to: ["agent@caf-gpt.com", "ally@forces.gc.ca"],
+          cc: ["second@forces.gc.ca"],
+          body: "Sensitive inbound body",
+          messageId: `<${_label}@forces.gc.ca>`,
+        });
+
+        if (_label === "model") {
+          mockGenerateText.mockRejectedValueOnce(new Error("model down with sensitive content"));
+        } else {
+          mockGenerateText.mockImplementationOnce(async (options: PrimeCoordinatorCallOptions) => {
+            await options.tools?.batch_research?.execute({
+              leave_queries: ["Read unavailable policy storage"],
+            });
+
+            return { text: "must not be returned", steps: [] };
+          });
+        }
+
+        const bindingSend = vi.spyOn(getEmailBinding(instance), "send");
+
+        await instance.onEmail(email);
+
+        return { replies: email.reply.mock.calls, structuredSends: bindingSend.mock.calls };
       });
 
-      if (_label === "model") {
-        mockGenerateText.mockRejectedValueOnce(new Error("model down with sensitive content"));
-      } else {
-        mockGenerateText.mockImplementationOnce(async (options: PrimeCoordinatorCallOptions) => {
-          await options.tools?.batch_research?.execute({
-            leave_queries: ["Read unavailable policy storage"],
-          });
-
-          return { text: "must not be returned", steps: [] };
-        });
-      }
-
-      const bindingSend = vi.spyOn(getEmailBinding(instance), "send");
-
-      await instance.onEmail(email);
-
-      return { replies: email.reply.mock.calls, structuredSends: bindingSend.mock.calls };
-    });
-
-    expect(result.structuredSends).toHaveLength(1);
-    expect(result.replies).toHaveLength(0);
-    const sent = result.structuredSends[0][0];
-    expect(sent).toMatchObject({
-      from: { email: "agent@caf-gpt.com", name: "CAF-GPT" },
-      to: `${_label}@forces.gc.ca`,
-      subject: "Error Processing Email",
-      headers: {
-        "In-Reply-To": `<${_label}@forces.gc.ca>`,
-        References: `<${_label}@forces.gc.ca>`,
-      },
-    });
-    expect(sent.text).toBeTypeOf("string");
-    expect(sent.html).toBeUndefined();
-    expect(sent.headers).not.toHaveProperty("Message-ID");
-    expect(JSON.stringify(sent)).not.toContain("Sensitive inbound body");
-    expect(JSON.stringify(sent)).not.toContain("ally@forces.gc.ca");
-  });
+      expect(result.structuredSends).toHaveLength(1);
+      expect(result.replies).toHaveLength(0);
+      const sent = result.structuredSends[0][0];
+      expect(sent).toMatchObject({
+        from: { email: "agent@caf-gpt.com", name: "CAF-GPT" },
+        to: `${_label}@forces.gc.ca`,
+        subject: "Error Processing Email",
+        headers: {
+          "In-Reply-To": `<${_label}@forces.gc.ca>`,
+          References: `<${_label}@forces.gc.ca>`,
+        },
+      });
+      expect(sent.text).toBeTypeOf("string");
+      expect(sent.html).toBeUndefined();
+      expect(sent.headers).not.toHaveProperty("Message-ID");
+      expect(JSON.stringify(sent)).not.toContain("Sensitive inbound body");
+      expect(JSON.stringify(sent)).not.toContain("ally@forces.gc.ca");
+    }
+  );
 
   it("resolves validation failures without AI work", async () => {
     const result = await runAsUser("invalid@forces.gc.ca", async (instance) => {
@@ -1161,41 +1161,41 @@ describe("UserAgent email processing", () => {
     expect(result.rawReads).toBe(2);
   });
 
-  it.each([
-    "null-prototype rejection",
-    "unreadable error name",
-  ])("sends one generic sender-only error reply for a %s", async (kind) => {
-    const sender = "raw-failure@forces.gc.ca";
+  it.each(["null-prototype rejection", "unreadable error name"])(
+    "sends one generic sender-only error reply for a %s",
+    async (kind) => {
+      const sender = "raw-failure@forces.gc.ca";
 
-    const sent = await runAsUser(sender, async (instance) => {
-      const email = createAgentEmail(sender, { to: ["agent@caf-gpt.com", "other@example.com"] });
+      const sent = await runAsUser(sender, async (instance) => {
+        const email = createAgentEmail(sender, { to: ["agent@caf-gpt.com", "other@example.com"] });
 
-      const error =
-        kind === "null-prototype rejection"
-          ? Object.create(null)
-          : Object.defineProperty(new Error("fixture"), "name", {
-              get: () => {
-                throw new Error("cannot read name");
-              },
-            });
+        const error =
+          kind === "null-prototype rejection"
+            ? Object.create(null)
+            : Object.defineProperty(new Error("fixture"), "name", {
+                get: () => {
+                  throw new Error("cannot read name");
+                },
+              });
 
-      email.getRaw.mockRejectedValue(error);
-      const sends = mockBindingSend(instance);
+        email.getRaw.mockRejectedValue(error);
+        const sends = mockBindingSend(instance);
 
-      await instance.onEmail(email);
+        await instance.onEmail(email);
 
-      return sends.mock.calls.map(([message]) => message);
-    });
+        return sends.mock.calls.map(([message]) => message);
+      });
 
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({
-      to: sender,
-      subject: "Error Processing Email",
-      text: "Something went sideways on my end while processing your email.\nPlease try again.",
-    });
-    expect(sent[0].cc).toBeUndefined();
-    expect(sent[0].html).toBeUndefined();
-  });
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        to: sender,
+        subject: "Error Processing Email",
+        text: "Something went sideways on my end while processing your email.\nPlease try again.",
+      });
+      expect(sent[0].cc).toBeUndefined();
+      expect(sent[0].html).toBeUndefined();
+    }
+  );
 
   it("does not send a fallback or schedule memory after sendEmail fails", async () => {
     const result = await runAsUser("send-failure@forces.gc.ca", async (instance) => {
@@ -1285,81 +1285,95 @@ describe("UserAgent email processing", () => {
     expect(result).toEqual({ aiCalls: 0, replies: 0 });
   });
 
-  it.each([
-    "update_memory",
-    "leave_memory_unchanged",
-  ] as const)("persists the scheduled LLM's %s decision and prunes expired versions", async (toolName) => {
-    const result = await runAsUser("memory@forces.gc.ca", async (instance) => {
-      const run = vi.spyOn(env.AI, "run").mockResolvedValue({
-        choices: [
-          {
-            finish_reason: "tool_calls",
-            message: {
-              role: "assistant",
-              content: "",
-              tool_calls: [
-                {
-                  id: "memory-decision",
-                  type: "function",
-                  function: {
-                    name: toolName,
-                    arguments: JSON.stringify(
-                      toolName === "update_memory" ? { content: "Updated memory content" } : {}
-                    ),
-                  },
+  it.each(["update_memory", "leave_memory_unchanged"] as const)(
+    "persists the scheduled LLM's %s decision and prunes expired versions",
+    async (toolName) => {
+      const result = await runAsUser("memory@forces.gc.ca", async (instance) => {
+        // Select the raw-response overload; Vitest otherwise infers the last (JSON) overload.
+        const binding: {
+          run(
+            model: "@cf/zai-org/glm-5.3",
+            inputs: AiModels["@cf/zai-org/glm-5.3"]["inputs"],
+            options: AiOptions & { returnRawResponse: true }
+          ): Promise<Response>;
+        } = env.AI;
+
+        const run = vi.spyOn(binding, "run").mockResolvedValue(
+          Response.json({
+            choices: [
+              {
+                finish_reason: "tool_calls",
+                message: {
+                  role: "assistant",
+                  content: "",
+                  tool_calls: [
+                    {
+                      id: "memory-decision",
+                      type: "function",
+                      function: {
+                        name: toolName,
+                        arguments: JSON.stringify(
+                          toolName === "update_memory" ? { content: "Updated memory content" } : {}
+                        ),
+                      },
+                    },
+                  ],
                 },
-              ],
-            },
-          },
-        ],
+              },
+            ],
+          })
+        );
+
+        const now = Date.now();
+        const expired = now - MEMORY_VERSION_RETENTION_MS;
+        const archived = { ts: expired - 1000, text: "Newest expired memory" };
+        instance.setState({
+          memory: "Old memory",
+          versions: [{ ts: expired - 2000, text: "Older expired memory" }, archived],
+        });
+
+        const task = {
+          emailContext: "Subject: Preference\n\nI prefer short answers.",
+          agentReply: "Understood.",
+        };
+
+        await instance.runMemoryUpdate(task);
+
+        return { state: instance.state, requests: run.mock.calls, archived, task };
       });
 
-      const now = Date.now();
-      const expired = now - MEMORY_VERSION_RETENTION_MS;
-      const archived = { ts: expired - 1000, text: "Newest expired memory" };
-      instance.setState({
-        memory: "Old memory",
-        versions: [{ ts: expired - 2000, text: "Older expired memory" }, archived],
+      expect(result.requests).toHaveLength(1);
+      expect(result.requests[0][0]).toBe("@cf/zai-org/glm-5.3");
+      expect(result.requests[0][1]).toMatchObject({
+        reasoning_effort: "high",
+        tool_choice: "required",
+        tools: expect.arrayContaining([
+          expect.objectContaining({ function: expect.objectContaining({ name: "update_memory" }) }),
+          expect.objectContaining({
+            function: expect.objectContaining({ name: "leave_memory_unchanged" }),
+          }),
+        ]),
       });
+      expect(result.requests[0][2]).toMatchObject({
+        gateway: { id: "caf-gpt" },
+        returnRawResponse: true,
+      });
+      const request = JSON.stringify(result.requests[0][1]);
 
-      const task = {
-        emailContext: "Subject: Preference\n\nI prefer short answers.",
-        agentReply: "Understood.",
-      };
-
-      await instance.runMemoryUpdate(task);
-
-      return { state: instance.state, requests: run.mock.calls, archived, task };
-    });
-
-    expect(result.requests).toHaveLength(1);
-    expect(result.requests[0][0]).toBe("@cf/zai-org/glm-5.3");
-    expect(result.requests[0][1]).toMatchObject({
-      reasoning_effort: "high",
-      tool_choice: "required",
-      tools: expect.arrayContaining([
-        expect.objectContaining({ function: expect.objectContaining({ name: "update_memory" }) }),
-        expect.objectContaining({
-          function: expect.objectContaining({ name: "leave_memory_unchanged" }),
-        }),
-      ]),
-    });
-    expect(result.requests[0][2]).toMatchObject({ gateway: { id: "caf-gpt" } });
-    const request = JSON.stringify(result.requests[0][1]);
-
-    expect(request).toContain("Old memory");
-    expect(request).toContain("Memory Update Agent");
-    expect(request).toContain("I prefer short answers.");
-    expect(request).toContain(result.task.agentReply);
-    expect(result.state.memory).toBe(
-      toolName === "update_memory" ? "Updated memory content" : "Old memory"
-    );
-    expect(result.state.versions).toEqual(
-      toolName === "update_memory"
-        ? [result.archived, expect.objectContaining({ text: "Old memory" })]
-        : [result.archived]
-    );
-  });
+      expect(request).toContain("Old memory");
+      expect(request).toContain("Memory Update Agent");
+      expect(request).toContain("I prefer short answers.");
+      expect(request).toContain(result.task.agentReply);
+      expect(result.state.memory).toBe(
+        toolName === "update_memory" ? "Updated memory content" : "Old memory"
+      );
+      expect(result.state.versions).toEqual(
+        toolName === "update_memory"
+          ? [result.archived, expect.objectContaining({ text: "Old memory" })]
+          : [result.archived]
+      );
+    }
+  );
 
   it("does not persist oversize memory updates", async () => {
     vi.spyOn(MemoryFooAgent.prototype, "updateMemory").mockResolvedValue({

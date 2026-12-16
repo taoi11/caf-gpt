@@ -10,7 +10,7 @@
  * - AgentCoordinator: Coordinates Prime Foo with AI SDK loop control and a shared three-call budget
  */
 
-import { APICallError, generateText, stepCountIs, tool } from "ai";
+import { APICallError, generateText, stepCountIs, tool, ToolChoiceViolationError } from "ai";
 import { z } from "zod";
 import type { AppConfig } from "../config";
 import { AgentAPIError, AgentTimeoutError, AgentValidationError, BaseAppError } from "../errors";
@@ -294,6 +294,10 @@ How to use CAF-GPT:<br>
       }
 
       this.logger.error("Prime_foo processing failed", errorMetadata);
+
+      if (ToolChoiceViolationError.isInstance(error)) {
+        throw new AgentValidationError("Prime_foo tool call limit exceeded");
+      }
 
       if (isModelTimeout(error)) {
         throw new AgentTimeoutError("Prime_foo AI call timed out or was aborted");

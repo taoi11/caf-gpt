@@ -18,7 +18,6 @@
 
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   createEmailRef,
@@ -64,18 +63,16 @@ describe("toLoggableErrorName", () => {
   it.each([
     "TypeError",
     "EmailParsingError",
+    "CloudflareAIError",
     "AI_APICallError",
     "InferenceUpstreamError",
     "AiInternalError",
   ])("keeps the allowlisted name %s", (name) => expect(toLoggableErrorName(name)).toBe(name));
 
-  it.each([
-    "ProjectFalcon",
-    "Delivery to user@forces.gc.ca failed",
-    "",
-    undefined,
-  ])("classifies a non-allowlisted name %j as OtherError", (name) =>
-    expect(toLoggableErrorName(name)).toBe(OTHER_ERROR_NAME));
+  it.each(["ProjectFalcon", "Delivery to user@forces.gc.ca failed", "", undefined])(
+    "classifies a non-allowlisted name %j as OtherError",
+    (name) => expect(toLoggableErrorName(name)).toBe(OTHER_ERROR_NAME)
+  );
 });
 
 describe("AI SDK error name allowlist", () => {
@@ -84,8 +81,7 @@ describe("AI SDK error name allowlist", () => {
     const sdkNames = new Set<string>();
 
     for (const pkg of ["ai", "@ai-sdk/provider"]) {
-      const packageDir = dirname(require.resolve(`${pkg}/package.json`));
-      const source = readFileSync(join(packageDir, "dist", "index.mjs"), "utf8");
+      const source = readFileSync(require.resolve(pkg), "utf8");
 
       for (const match of source.matchAll(/"(AI_[A-Za-z]+Error)"/g)) {
         sdkNames.add(match[1]);

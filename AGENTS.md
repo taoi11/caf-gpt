@@ -98,7 +98,7 @@ R2 organization: `${category}/${filename}`
 
 ## LLM Integration
 
-The codebase uses **Vercel AI SDK** (`ai` + `workers-ai-provider`) with native Workers AI models routed through Cloudflare AI Gateway via the Worker AI binding. The model factory retains the OpenAI Responses route for existing OpenAI configurations.
+The codebase uses **Vercel AI SDK** with Cloudflare's [`createAI`](https://developers.cloudflare.com/agents/models/ai-sdk/) provider from `agents/models/ai-sdk`.
 
 **Key points:**
 
@@ -106,9 +106,9 @@ The codebase uses **Vercel AI SDK** (`ai` + `workers-ai-provider`) with native W
 - **Prompt templating**: Uses `PromptManager` with `{variable}` syntax for template rendering
 - **Tool validation**: Uses Zod input schemas for Prime Foo, memory, and indexed research tool calls
 - **Tool calling**: Prime Foo, Memory Foo, and indexed policy agents use AI SDK `generateText()` tools
-- **AI Gateway**: Routes native models through `createWorkersAI` with the `AI` Worker binding and gateway `caf-gpt`; Neon keeps `@ai-sdk/google`'s native Generate Content builder/parser but sends its JSON through catalog `AI.run("google/gemini-4-neon", body, { returnRawResponse: true, gateway: { id: "caf-gpt" }, extraHeaders: { "cf-aig-allowed-providers": "google-vertex-ai" } })`, without an `openaiEndpoint` override. This preserves native Gemini thinking and selects the catalog's serving provider even with multi-provider routing disabled. Other Google models and OpenAI Responses retain `workers-ai-provider/gateway` passthrough. Third-party calls carry no provider key and use AI Gateway Unified Billing credits. No Cloudflare REST API token is used.
-- **Models**: four selections in `src/config.ts`. **Main** (Prime Foo) and **memory** (Memory Foo) use `@cf/zai-org/glm-5.3`; **feedback notes** (Pace Foo) use `google/gemini-4-neon` (native Gemini API via AI Gateway, temperature 1 per Google's Gemini 3+ guidance); **research** (Leave, DOAD and QR&O Foo) uses `@cf/deepseek-ai/deepseek-v4.1-flash-1017`. Temperature is 0 except for Gemini. All request high reasoning effort. `createModel` routes `@cf/` to the Workers AI binding, `google/<id>` to the native Gemini API (`@ai-sdk/google`), and other ids to OpenAI Responses.
-- **Streaming is disabled** for CPU efficiency in Cloudflare Workers. Neon's catalog transport rejects any endpoint except its nonstreaming Generate Content POST; it forwards the abort signal and returns the raw binding Response to the Google SDK. Numeric API status and binding error code may be logged, never raw responses or error text.
+- **AI Gateway**: `createModel` uses the `AI` binding and gateway `caf-gpt`. Pass `@cf/` IDs directly to the provider. For explicit Google and OpenAI overrides, wrap the native Gemini or Responses model object so the vendor SDK keeps its request format and the gateway supplies credentials. No Cloudflare REST API token is used.
+- **Models**: `src/config.ts` selects `@cf/zai-org/glm-5.3` for Prime Foo, Pace Foo feedback notes and Memory Foo, and `@cf/deepseek-ai/deepseek-v4.1-flash-1017` for Leave, DOAD and QR&O research. All defaults use temperature 0 and `providerOptions.cloudflare.reasoningEffort: "high"`, sent as `reasoning_effort` in the request body.
+- **Streaming is disabled** for CPU efficiency in Cloudflare Workers. The provider requests a raw `Response` from `AI.run`. Numeric API status and binding error code may be logged, never raw responses or error text.
 
 ## Adding New Agents/Sub-agents
 
@@ -151,7 +151,7 @@ tools: {
 
 ### Testing Conventions
 
-- Two Vitest projects, both run by `npm run test`: `tests/unit/**` in a Node environment (`vitest.config.ts`) and `tests/workers/**` on the real Workers runtime (`vitest.workers.config.mts`, `@cloudflare/vitest-pool-workers`). The unit project runs first and a failure stops the script before the Workers project.
+- Two Vitest projects, both run by `npm run test`: `tests/unit/**` in a Node environment (`vitest.config.ts`) and `tests/workers/**` on the real Workers runtime (`vitest.workers.config.mts`, `@cloudflare/vitest-plugin`). The unit project runs first and a failure stops the script before the Workers project.
 - Use Vitest with `vi.fn()` and `vi.spyOn()`. `vi.mock()` is banned by the vendored `anti-slop/no-module-mocking` rule: replace dependencies through the real injection seams (`AgentCoordinatorDependencies`, `BaseAgentDependencies`, `AgentCoordinator.create(env, config, dependencies)`) or shared fixtures (`tests/mocks/`, `tests/workers/fixtures.ts`).
 - Test agent logic with stubbed LLM responses (see `tests/unit/PaceFooAgent.test.ts`); test email components (see `tests/unit/HtmlEmailComposer.test.ts`, `tests/unit/QuotedHistory.test.ts`) and validators (see `tests/unit/EmailValidator.test.ts`).
 - `tests/setup.ts` clears the `DocumentRetriever` cache before every unit test, so tests never share R2 cache state.
@@ -202,6 +202,10 @@ The `EMAIL` `send_email` binding permits only `agent@caf-gpt.com` and `pacenote@
 
 - **Prompts use caching**: `PromptManager` caches non-blank prompt assets without eviction; the fixed set of prompt names used by the app bounds the cache. Use its methods, don't read files directly.
 - **Signature appending**: `AgentCoordinator.processWithPrimeFoo()` appends the CAF-GPT signature to Prime Foo replies (includes GitHub link)
+
+## Dependency updates
+
+Keep `package-lock.json` when updating dependencies. Verify the result with `npm ci`, `npm audit`, `npm audit --omit=dev` and the full test suite.
 
 ## Known limitations (accepted)
 

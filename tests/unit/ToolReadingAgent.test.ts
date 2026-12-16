@@ -318,23 +318,23 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
     { answer: "Unsupported conclusion", sources: ["5019-0", "5031-1"] },
     { answer: "Missing sources", sources: [] },
     { answer: " ", sources: ["5019-0"] },
-  ])("returns a correctable error for invalid submissions: $answer", async ({
-    answer,
-    sources,
-  }) => {
-    const model = scriptedModel([
-      readStep("5019-0"),
-      submitStep(answer, sources),
-      submitStep("Corrected answer citing DOAD 5019-0."),
-      answerStep("Should never run"),
-    ]);
+  ])(
+    "returns a correctable error for invalid submissions: $answer",
+    async ({ answer, sources }) => {
+      const model = scriptedModel([
+        readStep("5019-0"),
+        submitStep(answer, sources),
+        submitStep("Corrected answer citing DOAD 5019-0."),
+        answerStep("Should never run"),
+      ]);
 
-    await expect(agentFor(model).research({ question: QUESTION })).resolves.toBe(
-      "Corrected answer citing DOAD 5019-0."
-    );
-    expect(model.doGenerateCalls).toHaveLength(3);
-    expect(JSON.stringify(model.doGenerateCalls[2].prompt)).toContain("submit_answer error:");
-  });
+      await expect(agentFor(model).research({ question: QUESTION })).resolves.toBe(
+        "Corrected answer citing DOAD 5019-0."
+      );
+      expect(model.doGenerateCalls).toHaveLength(3);
+      expect(JSON.stringify(model.doGenerateCalls[2].prompt)).toContain("submit_answer error:");
+    }
+  );
 
   it("shares the two corrections across both tools and accepts a sixth-step submission", async () => {
     const model = scriptedModel([
@@ -389,7 +389,7 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
     const agent = new DoadFooAgent(mockEnv, createConfig(mockEnv));
 
     await expect(agent.research({ question: QUESTION })).rejects.toMatchObject({
-      name: "AI_APICallError",
+      name: "CloudflareAIError",
     });
     expectLogged("doad_foo tool-reading research failed", { aiUpstreamCode: 9999 });
     expect(loggedText()).not.toContain("private outage details");
