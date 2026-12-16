@@ -389,7 +389,7 @@ describe("ToolReadingAgent read_file loop (real generateText)", () => {
     const agent = new DoadFooAgent(mockEnv, createConfig(mockEnv));
 
     await expect(agent.research({ question: QUESTION })).rejects.toMatchObject({
-      name: "AI_APICallError",
+      name: "CloudflareAIError",
     });
     expectLogged("doad_foo tool-reading research failed", { aiUpstreamCode: 9999 });
     expect(loggedText()).not.toContain("private outage details");

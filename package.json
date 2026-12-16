@@ -16,12 +16,12 @@
   "dependencies": {
     "@ai-sdk/google": "^4.0.140",
     "@ai-sdk/openai": "^4.0.135",
+    "@ai-sdk/provider": "^4.0.41",
     "agents": "^0.36.3",
     "ai": "^7.1.6",
     "html-to-text": "^10.0.1",
     "htmlparser2": "^12.0.0",
     "postal-mime": "^4.2.1",
-    "workers-ai-provider": "^4.0.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {

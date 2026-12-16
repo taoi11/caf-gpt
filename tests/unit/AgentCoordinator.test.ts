@@ -187,27 +187,29 @@ describe("Prime Foo tool error mapping", () => {
 
     const run = vi
       .fn()
-      .mockResolvedValueOnce({
-        choices: [
-          {
-            finish_reason: "tool_calls",
-            message: {
-              role: "assistant",
-              content: "",
-              tool_calls: [
-                {
-                  id: "research-1",
-                  type: "function",
-                  function: {
-                    name: "batch_research",
-                    arguments: JSON.stringify({ doad_queries: ["Which policy?"] }),
+      .mockResolvedValueOnce(
+        Response.json({
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [
+                  {
+                    id: "research-1",
+                    type: "function",
+                    function: {
+                      name: "batch_research",
+                      arguments: JSON.stringify({ doad_queries: ["Which policy?"] }),
+                    },
                   },
-                },
-              ],
+                ],
+              },
             },
-          },
-        ],
-      })
+          ],
+        })
+      )
       .mockRejectedValue(bindingError);
 
     Object.assign(env.AI, { run });
