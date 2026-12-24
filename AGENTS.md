@@ -4,7 +4,7 @@ Instructions and architecture patterns for LLM developers and AI agents.
 
 ## Project Overview
 
-CAF-GPT is a backend-only email agent platform using a multi-agent coordinator pattern, built with TypeScript and deployed on Cloudflare Workers. The system uses Cloudflare Email Routing + Email Workers for inbound email processing, routes emails to specialized AI agents (policy questions, feedback notes), retrieves context from Cloudflare R2 storage, and sends AI-generated replies through the structured Cloudflare Email Service binding.
+CAF-GPT is an email agent platform using a multi-agent coordinator pattern, built with TypeScript and deployed on Cloudflare Workers. The system uses Cloudflare Email Routing + Email Workers for inbound email processing, routes emails to specialized AI agents (policy questions, feedback notes), retrieves context from Cloudflare R2 storage, and sends AI-generated replies through the structured Cloudflare Email Service binding. The Worker also serves a static homepage from `public/` through the `ASSETS` binding, but all application logic is email-driven.
 
 ## Development Commands
 
@@ -29,8 +29,7 @@ There are no GitHub Actions workflows. Quality gates are the local commands abov
 
 ### Development Philosophy
 
-- **"Leroy Jenkins - We push to main"**: This is a hobby app, debugging directly on main branch is expected
-- No staging/dev environment complexity - deploy to production and fix issues there
+- **Work on branches targeting `dev`, via pull requests**: feature and dependency work lands on `dev` through merged PRs, and `dev` is merged into `main` as a release PR. This is a hobby app, so there is no staging environment - deploy to production and fix issues there
 - **Official docs first**: pick the implementation route the platform or framework's current official documentation supports before adding workarounds or custom glue, because supported routes keep working across upgrades.
 
 ## Agent Architecture Patterns
@@ -62,9 +61,9 @@ Emails are processed through **Cloudflare Email Workers**:
   - DOAD and QR&O identifiers come from shared `| Id | Title | File |` manifest tables on R2 (`doad/index_v2.md`, `qro/index_v2.md`), parsed by `parseManifestTable` / `parseManifestRows` in `src/agents/utils/ManifestParser.ts`; it rejects absolute paths, dot or empty segments, backslashes, traversal, and non-`.md` files.
 - `generate_feedback_note` delegates to `PaceFooAgent.generateNote(rank, context)`.
   - PaceFooAgent loads competencies from R2 (`paceNote/{rank}.md`) and generates feedback.
-  - Rank files: `cpl.md`, `mcpl.md`, `sgt.md`, `wo.md`.
+  - Rank files: `cpl.md`, `mcpl.md`, `sgt.md`, `wo.md`, plus a shared `examples.md`.
 - **Circuit breaker**: Prime Foo reserves at most 3 tool calls per email across both tools, including calls made in parallel during the same model step. `prepareStep` sets `toolChoice: "none"` once the budget is used, and `stopWhen: [stepCountIs(4), stopOnToolError]` bounds the loop and stops after the first failed tool step without retrying it. A run that ends on a tool call, truncates its answer, or returns blank text after tool work fails to the error-reply boundary; a clean, tool-free stop without text still deliberately declines to send a reply.
-- `MemoryFooAgent` runs after the reply is accepted: `UserAgent` schedules the durable `runMemoryUpdate` job (idempotent, 3 attempts, 1-minute delay), so the memory decision never blocks or fails the reply. Its cap and retention rules live in `src/agents/memoryPolicy.ts` (8,000 characters, 10 retained versions, 90-day version retention).
+  - `MemoryFooAgent` runs after the reply is accepted: `UserAgent` schedules the durable `runMemoryUpdate` job (idempotent, 3 attempts, 1-second delay), so the memory decision never blocks or fails the reply. Its cap and retention rules live in `src/agents/memoryPolicy.ts` (8,000 characters, 10 retained versions, 90-day version retention).
 
 ### Tool Input Validation with Zod
 
@@ -107,8 +106,8 @@ The codebase uses **Vercel AI SDK** with Cloudflare's [`createAI`](https://devel
 - **Tool validation**: Uses Zod input schemas for Prime Foo, memory, and indexed research tool calls
 - **Tool calling**: Prime Foo, Memory Foo, and indexed policy agents use AI SDK `generateText()` tools
 - **AI Gateway**: `createModel` uses the `AI` binding and gateway `caf-gpt`. Pass `@cf/` IDs directly to the provider. For explicit Google and OpenAI overrides, wrap the native Gemini or Responses model object so the vendor SDK keeps its request format and the gateway supplies credentials. No Cloudflare REST API token is used.
-- **Models**: `src/config.ts` selects `@cf/zai-org/glm-5.3` for Prime Foo, Pace Foo feedback notes and Memory Foo, and `@cf/deepseek-ai/deepseek-v4.1-flash-1017` for Leave, DOAD and QR&O research. All defaults use temperature 0 and `providerOptions.cloudflare.reasoningEffort: "high"`, sent as `reasoning_effort` in the request body.
-- **Streaming is disabled** for CPU efficiency in Cloudflare Workers. The provider requests a raw `Response` from `AI.run`. Numeric API status and binding error code may be logged, never raw responses or error text.
+  - **Models**: `src/config.ts` selects `@cf/zai-org/glm-5.3` for Prime Foo, Pace Foo feedback notes and Memory Foo, and `@cf/deepseek-ai/deepseek-v4.1-flash-1017` for Leave, DOAD and QR&O research. All defaults use temperature 0. The two default Workers AI models also get `providerOptions.cloudflare.reasoningEffort: "high"` (sent as `reasoning_effort`); Google and OpenAI overrides get their own high-effort provider options instead (see `createProviderOptions` in `BaseAgent.ts`).
+- **Streaming is disabled** for CPU efficiency in Cloudflare Workers. Numeric API status and binding error code may be logged, never raw responses or error text.
 
 ## Adding New Agents/Sub-agents
 
@@ -239,11 +238,11 @@ Keep `package-lock.json` when updating dependencies. Verify the result with `npm
 
 ## TypeScript Comment Standards
 
-This repository follows a strict commenting standard for **ALL** TypeScript files.
+This repository follows a strict commenting standard for **ALL** TypeScript files under `src/` and `tests/`, except `tests/unit/memoryPolicy.test.ts` (it has no file-level header). `tools/` is excluded (vendored anti-slop plugin), as is the generated `worker-configuration.d.ts`.
 
 ### File-Level Comments (Required)
 
-Every TypeScript module must have a JSDoc comment block at the **very top** that:
+Every TypeScript module in `src/` must have a JSDoc comment block at the **very top** that:
 
 1. Includes the file path (relative to repo root)
 2. States the responsibility/purpose of the code in the file
@@ -257,9 +256,8 @@ Every TypeScript module must have a JSDoc comment block at the **very top** that
  *
  * Top-level declarations:
  * - BaseAgent: Base agent with AI SDK integration and template-based prompts
- * - createModel: Creates AI model via AI Gateway provider
- * - callLangChain: Backward-compatible wrapper for plain text model calls
- * - callLangChainStructured: Backward-compatible wrapper for structured model calls
+ * - createModel: Routes Workers AI, Google Gemini or OpenAI Responses models through AI Gateway
+ * - callLangChain: Plain-text model call used by one-call sub-agents
  */
 ```
 
