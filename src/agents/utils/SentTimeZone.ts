@@ -16,6 +16,7 @@
  * - saveSentOffset: Saves the user's last good offset
  * - loadSavedSentOffset: Reads the user's last saved offset, if still retained
  * - resolveSentZone: Decides the Sent: zone for the reply to one inbound email
+ * - deleteExpiredTimes: Prunes on the mail path without counting unrelated rows
  * - pruneSentTimes: Deletes expired send times and offsets; returns the rows left
  */
 
@@ -73,6 +74,7 @@ function ensureSentTables(sql: ThreadSql): void {
     sent_at INTEGER NOT NULL,
     created_at INTEGER NOT NULL
   )`;
+  void sql`CREATE INDEX IF NOT EXISTS reply_age ON cafgpt_reply_sent_times(created_at)`;
   void sql`CREATE TABLE IF NOT EXISTS cafgpt_sent_offset (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     offset_minutes INTEGER NOT NULL,
@@ -93,7 +95,7 @@ export function recordReplySentTime(
   if (!messageId) return false;
   void sql`INSERT OR REPLACE INTO cafgpt_reply_sent_times (message_id, sent_at, created_at)
     VALUES (${messageId}, ${sentAtMs}, ${now})`;
-  pruneSentTimes(sql, now);
+  deleteExpiredTimes(sql, now);
 
   return true;
 }
@@ -107,7 +109,7 @@ export function saveSentOffset(sql: ThreadSql, offsetMinutes: number, now: numbe
 
 /** Read the last saved offset after pruning expired rows. */
 export function loadSavedSentOffset(sql: ThreadSql, now: number): number | undefined {
-  pruneSentTimes(sql, now);
+  deleteExpiredTimes(sql, now);
 
   return sql<OffsetRow>`SELECT offset_minutes FROM cafgpt_sent_offset WHERE id = 1`[0]
     ?.offset_minutes;
@@ -162,7 +164,7 @@ export function resolveSentZone(
 
   if (quotedWallMs === undefined) return fallbackZone(sql, now, true, "quoted_sent_unparseable");
 
-  pruneSentTimes(sql, now);
+  deleteExpiredTimes(sql, now);
 
   const inReplyTo = parseMessageIdList(parsedEmail.inReplyTo).filter(
     (id) => id !== parsedEmail.messageId
@@ -200,12 +202,17 @@ export function resolveSentZone(
   return learnedZone(offset);
 }
 
-/** Delete expired send times and offset; return the remaining row count. */
-export function pruneSentTimes(sql: ThreadSql, now: number): number {
+/** Remove expired sent data using the sender's SQL binding and current time. */
+function deleteExpiredTimes(sql: ThreadSql, now: number): void {
   ensureSentTables(sql);
   const cutoff = now - THREAD_HISTORY_RETENTION_MS;
   void sql`DELETE FROM cafgpt_reply_sent_times WHERE created_at < ${cutoff}`;
   void sql`DELETE FROM cafgpt_sent_offset WHERE updated_at < ${cutoff}`;
+}
+
+/** Delete expired send times and offset; return the remaining row count. */
+export function pruneSentTimes(sql: ThreadSql, now: number): number {
+  deleteExpiredTimes(sql, now);
 
   const times =
     sql<{ count: number }>`SELECT COUNT(*) AS count FROM cafgpt_reply_sent_times`[0]?.count ?? 0;

@@ -16,6 +16,7 @@
  * - getThreadMessageIds: Valid Message-IDs that link an inbound email to an earlier turn
  * - loadThreadHistory: Finds the stored thread for an inbound email and returns its history
  * - recordThreadTurn: Stores the replied-to inbound email as the newest turn of its thread
+ * - deleteExpiredHistory: Prunes on the mail path without counting unrelated rows
  * - pruneThreadHistory: Deletes expired turns and mappings; returns the turns left
  */
 
@@ -78,6 +79,9 @@ function ensureThreadTables(sql: ThreadSql): void {
     created_at INTEGER NOT NULL,
     block TEXT NOT NULL
   )`;
+  void sql`CREATE INDEX IF NOT EXISTS turn_by_thread ON cafgpt_thread_turns(thread_id, created_at DESC, id DESC)`;
+  void sql`CREATE INDEX IF NOT EXISTS turn_age ON cafgpt_thread_turns(created_at)`;
+  void sql`CREATE INDEX IF NOT EXISTS alias_age ON cafgpt_thread_messages(created_at)`;
 }
 
 /**
@@ -101,7 +105,7 @@ export function loadThreadHistory(
   parsedEmail: ParsedEmailData,
   now: number
 ): ThreadLookup {
-  pruneThreadHistory(sql, now);
+  deleteExpiredHistory(sql, now);
   let threadId: string | undefined;
 
   for (const messageId of getThreadMessageIds(parsedEmail)) {
@@ -167,16 +171,21 @@ export function recordThreadTurn(
     void sql`DELETE FROM cafgpt_thread_turns WHERE thread_id = ${threadId} AND id NOT IN (
       SELECT id FROM cafgpt_thread_turns WHERE thread_id = ${threadId}
       ORDER BY created_at DESC, id DESC LIMIT ${THREAD_HISTORY_MAX_TURNS})`;
-    pruneThreadHistory(sql, now);
+    deleteExpiredHistory(sql, now);
   });
 }
 
-/** Delete expired turns and mappings, returning the remaining turn count. */
-export function pruneThreadHistory(sql: ThreadSql, now: number): number {
+/** Remove expired turns and mappings using the sender's SQL binding and current time. */
+function deleteExpiredHistory(sql: ThreadSql, now: number): void {
   ensureThreadTables(sql);
   const cutoff = now - THREAD_HISTORY_RETENTION_MS;
   void sql`DELETE FROM cafgpt_thread_turns WHERE created_at < ${cutoff}`;
   void sql`DELETE FROM cafgpt_thread_messages WHERE created_at < ${cutoff}`;
+}
+
+/** Delete expired turns and mappings, returning the remaining turn count. */
+export function pruneThreadHistory(sql: ThreadSql, now: number): number {
+  deleteExpiredHistory(sql, now);
 
   return sql<{ count: number }>`SELECT COUNT(*) AS count FROM cafgpt_thread_turns`[0]?.count ?? 0;
 }
